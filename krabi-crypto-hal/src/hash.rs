@@ -36,8 +36,10 @@ pub trait Hash<H: HashAlg>: HashParams<H> + ErrorType {
     fn update(&mut self, state: &mut State<H, Self::State>, data: &[u8])
     -> Result<(), Self::Error>;
 
-    /// Finish the hash and write the digest to `out`. On `Err`, `out` is
-    /// unspecified.
+    /// Finish the hash and write the digest to `out`.
+    ///
+    /// Implementations must release any hardware context associated with
+    /// `state` even when returning `Err`, and `out` is unspecified on `Err`.
     fn finalize(
         &mut self,
         state: State<H, Self::State>,

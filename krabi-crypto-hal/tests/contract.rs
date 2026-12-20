@@ -69,6 +69,7 @@ impl Hash<Sha256> for Mock {
 
     fn finalize(&mut self, state: State<Sha256, u32>, out: &mut [u8; 32]) -> Result<(), ErrorKind> {
         self.open_hashes -= 1;
+        out.fill(0);
         out[..4].copy_from_slice(&state.into_inner().to_be_bytes());
         Ok(())
     }
@@ -80,6 +81,7 @@ impl HashSnapshot<Sha256> for Mock {
         state: &State<Sha256, u32>,
         out: &mut [u8; 32],
     ) -> Result<(), ErrorKind> {
+        out.fill(0);
         out[..4].copy_from_slice(&state.as_inner().to_be_bytes());
         Ok(())
     }
@@ -129,6 +131,12 @@ fn by_value_hkdf<E: Hkdf<Sha256>>(
     engine.expand(&prk, info, out)
 }
 
+fn expected_digest(sum: u32) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    out[..4].copy_from_slice(&sum.to_be_bytes());
+    out
+}
+
 #[test]
 fn two_hashes_and_a_snapshot() {
     let mut m = Mock::default();
@@ -136,35 +144,44 @@ fn two_hashes_and_a_snapshot() {
     let mut b = m.init().unwrap();
     m.update(&mut a, &[1, 2]).unwrap();
     m.update(&mut b, &[10]).unwrap();
-    let mut mid = [0u8; 32];
+    let mut mid = [0xaa; 32];
     <&mut Mock as HashSnapshot<Sha256>>::snapshot(&mut &mut m, &a, &mut mid).unwrap();
     let cloned = a.clone();
     assert_eq!(cloned.into_inner(), 3);
     m.update(&mut a, &[3]).unwrap();
-    let (mut ea, mut eb) = ([0u8; 32], [0u8; 32]);
+    let (mut ea, mut eb) = ([0xaa; 32], [0xaa; 32]);
     m.finalize(a, &mut ea).unwrap();
     m.finalize(b, &mut eb).unwrap();
-    assert_eq!((mid[3], ea[3], eb[3]), (3, 6, 10));
+    assert_eq!(mid, expected_digest(3));
+    assert_eq!(ea, expected_digest(6));
+    assert_eq!(eb, expected_digest(10));
     assert_eq!(m.open_hashes, 0);
 }
 
 #[test]
 fn default_methods_and_mut_ref_blanket_impl() {
     let mut m = Mock::default();
-    assert_eq!(by_value_hash(&mut m, &[1, 2, 3]).unwrap()[3], 6);
-    assert_eq!(by_value_hash(Mock::default(), &[4]).unwrap()[3], 4);
+    assert_eq!(
+        by_value_hash(&mut m, &[1, 2, 3]).unwrap(),
+        expected_digest(6)
+    );
+    assert_eq!(
+        by_value_hash(Mock::default(), &[4]).unwrap(),
+        expected_digest(4)
+    );
 
     let key = m.import_block_key(&[0xff; 16]).unwrap();
     let mut one = [1u8; 16];
     let mut many = [[1u8; 16]];
     m.encrypt_block(&key, &mut one).unwrap();
     m.encrypt_blocks(&key, &mut many).unwrap();
-    assert_eq!(one, many[0]);
+    assert_eq!(one, [0xfe; 16]);
+    assert_eq!(many[0], [0xfe; 16]);
     m.destroy_block_key(key).unwrap();
 
     let mut via_ref = [1u8; 16];
     by_value_block(&mut m, &[0xff; 16], &mut via_ref).unwrap();
-    assert_eq!(via_ref, one);
+    assert_eq!(via_ref, [0xfe; 16]);
 }
 
 #[test]
@@ -201,7 +218,7 @@ fn hkdf() {
     let mut m = Mock::default();
     let mut okm = [0u8; 42];
     by_value_hkdf(&mut m, &[], b"ikm", b"info", &mut okm).unwrap();
-    assert_eq!(okm[0], 3 ^ 4);
+    assert_eq!(okm, [3 ^ 4; 42]);
     let mut big = vec![0u8; 255 * 32 + 1];
     assert_eq!(m.expand(&[0; 32], &[], &mut big), Err(ErrorKind::Length));
 }
