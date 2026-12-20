@@ -1,0 +1,19 @@
+[package]
+name = "krabi-crypto-hal-x86"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+description = "x86-64 instruction-set backends for krabi-crypto-hal and rand_core."
+license = "Apache-2.0"
+
+# Standalone: builds only for x86-64.
+[workspace]
+
+[dependencies]
+krabi-crypto-hal = { path = "../../krabi-crypto-hal" }
+zeroize = { version = "1.8", default-features = false }
+rand_core = { version = "0.10", default-features = false }
+
+[dev-dependencies]
+aes = "0.8"

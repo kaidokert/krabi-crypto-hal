@@ -1,0 +1,21 @@
+[package]
+name = "krabi-crypto-hal-armv8"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+description = "ARMv8 Cryptography Extension backends for krabi-crypto-hal."
+license = "Apache-2.0"
+
+# Standalone: builds only for little-endian aarch64 targets.
+[workspace]
+
+[dependencies]
+krabi-crypto-hal = { path = "../../krabi-crypto-hal" }
+zeroize = { version = "1.8", default-features = false }
+
+[dev-dependencies]
+sha2 = "0.10"
+sha3 = "0.10"
+hkdf = "0.12"
+aes = "0.8"
