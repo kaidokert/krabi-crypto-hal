@@ -1,0 +1,79 @@
+//! Error types and mapping for hardware crypto engines.
+//!
+//! Each machine declares one error type via [`ErrorType`], shared by all
+//! capabilities it implements because a single peripheral's faults cross
+//! capability boundaries. Drivers use their own type to preserve hardware
+//! error details and implement [`Error::kind`] to map to [`ErrorKind`] for
+//! generic callers (or use [`ErrorKind`] directly if no extra detail is
+//! needed).
+
+/// Coarse failure category returned by an operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ErrorKind {
+    /// A command failure, bus or DMA fault, or timeout.
+    Backend,
+    /// The machine is currently in use, for example from a non-blocking
+    /// sharing wrapper or a single-context peripheral with an open session.
+    Busy,
+    /// An earlier fault or abandoned operation left the machine unusable;
+    /// subsequent calls fail until the engine is reset.
+    Poisoned,
+    /// An input was rejected by the operation's domain rules.
+    InvalidInput,
+    /// A slice argument had a length the operation does not accept.
+    Length,
+    /// This machine does not provide the operation.
+    Unsupported,
+    /// Refused on policy grounds: authorization, a locked slot, or a canceled
+    /// user-presence check.
+    Denied,
+    /// The machine has not finished starting up.
+    NotReady,
+    /// No free slot for transient material.
+    NoSlot,
+}
+
+impl core::fmt::Display for ErrorKind {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            ErrorKind::Backend => "crypto engine failed",
+            ErrorKind::Busy => "crypto engine busy",
+            ErrorKind::Poisoned => "crypto engine needs reset",
+            ErrorKind::InvalidInput => "input rejected",
+            ErrorKind::Length => "invalid length",
+            ErrorKind::Unsupported => "operation unsupported",
+            ErrorKind::Denied => "operation denied",
+            ErrorKind::NotReady => "crypto engine not ready",
+            ErrorKind::NoSlot => "no free slot",
+        })
+    }
+}
+
+impl core::error::Error for ErrorKind {}
+
+/// A machine's error type.
+///
+/// Only `Debug` is required for diagnostic formatting; `Display` and
+/// [`core::error::Error`] are optional.
+pub trait Error: core::fmt::Debug {
+    /// Map this error to a coarse [`ErrorKind`].
+    fn kind(&self) -> ErrorKind;
+}
+
+impl Error for ErrorKind {
+    #[inline]
+    fn kind(&self) -> ErrorKind {
+        *self
+    }
+}
+
+/// The error type of a machine, shared by every capability it implements.
+pub trait ErrorType {
+    /// Error type returned by this machine's trait methods.
+    type Error: Error;
+}
+
+impl<T: ErrorType + ?Sized> ErrorType for &mut T {
+    type Error = T::Error;
+}

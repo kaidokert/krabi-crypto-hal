@@ -3,6 +3,10 @@ name = "krabi-crypto-hal"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
+description = "Blocking no_std traits for hardware crypto engines."
+readme = "README.md"
 license = "Apache-2.0"
+keywords = ["embedded", "no-std", "cryptography", "hardware", "hal"]
+categories = ["cryptography", "no-std", "no-std::no-alloc", "embedded"]
 
 [dependencies]
