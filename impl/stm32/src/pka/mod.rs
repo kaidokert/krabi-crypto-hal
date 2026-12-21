@@ -99,8 +99,9 @@ impl Verify<EcdsaP256> for Stm32Pka {
         signature: &[u8; 64],
     ) -> Result<bool, ErrorKind> {
         self.check_ready()?;
-        let r: &[u8; 32] = signature[..32].try_into().unwrap();
-        let s: &[u8; 32] = signature[32..].try_into().unwrap();
+        let [r, s] = signature.as_chunks::<32>().0 else {
+            return Ok(false);
+        };
         if !scalar_in_range(r) || !scalar_in_range(s) {
             return Ok(false);
         }
