@@ -1,14 +1,15 @@
 //! Algorithm-tagged wrappers for caller-held cryptographic material.
 //!
-//! A machine defines an inner type for its keys and hash states (raw octets,
-//! an expanded schedule, a wrapped blob, or a slot index). The wrapper
-//! carries the algorithm marker so that:
+//! A machine defines an inner type for its keys, signing keys, and hash
+//! states (for example, raw octets, an expanded schedule, a wrapped blob, a
+//! digest context, or a slot index). The wrapper carries the algorithm marker
+//! so that:
 //!
 //! - material for one algorithm cannot be passed to another, even when a
 //!   machine uses the same inner type for both;
-//! - methods taking [`Key`] or [`State`] can infer the algorithm type
-//!   parameter from the argument, which Rust cannot do through an associated
-//!   type alone.
+//! - methods taking [`Key`], [`SigningKey`], or [`State`] can infer the
+//!   algorithm type parameter from the argument, which Rust cannot do through
+//!   an associated type alone.
 //!
 //! ```compile_fail
 //! use krabi_crypto_hal::State;
@@ -18,17 +19,19 @@
 //! sha256_only(&state);
 //! ```
 //!
-//! Neither [`Key`] nor [`State`] implements `Debug`, preventing accidental
-//! `#[derive(Debug)]` on structs that hold cryptographic material.
+//! None of [`Key`], [`SigningKey`], or [`State`] implements `Debug`,
+//! preventing accidental `#[derive(Debug)]` on structs that hold
+//! cryptographic material.
 //!
 //! # Disposal
 //!
-//! The wrappers treat `Inner` as opaque (it may be a slot index rather than
-//! secret bytes) and do not erase memory on drop. Any inner type holding
-//! secret octets in RAM must erase them in its `Drop` implementation. Material backed by a hardware resource is
-//! released through the machine with
-//! [`BlockCipherEnc::destroy_block_key`](crate::BlockCipherEnc::destroy_block_key)
-//! or [`Hash::discard_state`](crate::Hash::discard_state).
+//! The wrappers treat `Inner` as opaque (it may be a slot index, not secret
+//! bytes) and add no memory erasure of their own on drop. Any inner type
+//! holding secret octets in RAM must erase them in its `Drop` implementation.
+//! Material backed by a hardware resource is released through the machine
+//! with [`BlockCipherEnc::destroy_block_key`](crate::BlockCipherEnc::destroy_block_key),
+//! [`Sign::destroy_signing_key`](crate::Sign::destroy_signing_key), or
+//! [`Hash::discard_state`](crate::Hash::discard_state).
 
 use core::marker::PhantomData;
 
@@ -74,6 +77,11 @@ branded!(
     /// A running hash state for algorithm `H`.
     State,
     H
+);
+branded!(
+    /// A signing key for scheme `S`.
+    SigningKey,
+    S
 );
 
 impl<H, Inner: Clone> Clone for State<H, Inner> {

@@ -2,20 +2,22 @@
 //!
 //! Each capability trait is parameterized by an algorithm marker so one
 //! machine can implement several algorithms (for example, SHA-256 and
-//! SHA-512) and key, block, and digest buffers are `[u8; N]` arrays checked
-//! at compile time. The provided markers are uninhabited enums, and
-//! [`BlockAlg`] and [`HashAlg`] are open traits so other crates can define
-//! additional algorithms.
+//! SHA-512), and buffers for raw keys, public keys, blocks, digests,
+//! signatures, and entropy are `[u8; N]` arrays. The provided markers are
+//! uninhabited enums, and [`BlockAlg`], [`HashAlg`], and [`SigAlg`] are open
+//! traits so other crates can define additional algorithms.
 
 mod sealed {
     pub trait Sealed {}
     impl<const N: usize> Sealed for [u8; N] {}
 }
 
-/// A fixed-size octet array used for key, block, and digest buffers.
+/// A fixed-size octet array used for fixed-length algorithm inputs and
+/// outputs (keys, blocks, digests, signatures, prehashes, and entropy).
 ///
-/// Implemented only for `[u8; N]`; sealed so `LEN` matches the slice length
-/// and methods can be added without breaking callers.
+/// Implemented only for `[u8; N]`; sealed so `LEN` always equals the slice
+/// length and trait methods can be added without breaking external
+/// implementations.
 pub trait ByteArray: AsRef<[u8]> + AsMut<[u8]> + Sized + sealed::Sealed {
     /// Length in octets.
     const LEN: usize;
@@ -45,6 +47,22 @@ pub trait HashAlg {
     const BLOCK_LEN: usize;
     /// Digest output octet array.
     type Digest: ByteArray;
+}
+
+/// A signature scheme.
+pub trait SigAlg {
+    /// Value to sign or verify, passed by reference: `[u8; N]` for a
+    /// fixed-size prehash, or `[u8]` for schemes that take a whole message.
+    ///
+    /// Unsized so both `[u8; N]` and `[u8]` can be passed as `&S::Input`
+    /// without a lifetime parameter on `SigAlg`.
+    type Input: ?Sized;
+    /// Public key octet array.
+    type PublicKey: ByteArray;
+    /// Signature octet array.
+    type Signature: ByteArray;
+    /// Per-signature hedge entropy octet array.
+    type Entropy: ByteArray;
 }
 
 macro_rules! marker {
@@ -116,3 +134,89 @@ impl HashAlg for Sha3_512 {
     const BLOCK_LEN: usize = 72;
     type Digest = [u8; 64];
 }
+
+marker!(
+    /// ECDSA over NIST P-256 with a 32-octet prehash.
+    ///
+    /// Public keys are uncompressed affine `x || y` (big-endian, without the
+    /// `0x04` SEC1 prefix) and signatures are big-endian `r || s`.
+    EcdsaP256
+);
+impl SigAlg for EcdsaP256 {
+    type Input = [u8; 32];
+    type PublicKey = [u8; 64];
+    type Signature = [u8; 64];
+    type Entropy = [u8; 32];
+}
+
+marker!(
+    /// ECDSA over NIST P-384 with a 48-octet prehash.
+    ///
+    /// Public keys are uncompressed affine `x || y` (big-endian, without the
+    /// `0x04` SEC1 prefix) and signatures are big-endian `r || s`.
+    EcdsaP384
+);
+impl SigAlg for EcdsaP384 {
+    type Input = [u8; 48];
+    type PublicKey = [u8; 96];
+    type Signature = [u8; 96];
+    type Entropy = [u8; 48];
+}
+
+marker!(
+    /// Pure Ed25519 (RFC 8032), taking the whole message as input.
+    ///
+    /// RFC 8032 signing is deterministic; `entropy` may be used for internal
+    /// side-channel blinding without altering the signature, or ignored.
+    ///
+    /// Verification must reject signatures whose `S` is not strictly below
+    /// the group order. Other RFC 8032 §5.1.7 edge cases (cofactored vs.
+    /// cofactorless equations, small-order points, and non-canonical point
+    /// encodings) are left to the implementation, so two verifiers may differ
+    /// on edge-case inputs that a conforming signer does not emit.
+    Ed25519
+);
+impl SigAlg for Ed25519 {
+    type Input = [u8];
+    type PublicKey = [u8; 32];
+    type Signature = [u8; 64];
+    type Entropy = [u8; 32];
+}
+
+macro_rules! rsa_pss_sha256 {
+    ($name:ident, $bits:literal, $len:literal, $pub_len:literal) => {
+        marker!(
+            #[doc = concat!(
+                        "RSASSA-PSS (RFC 8017 §8.1) with a ", stringify!($bits), "-bit modulus, ",
+                        "SHA-256 for the message digest and MGF1, and a 32-octet salt."
+                    )]
+            ///
+            /// `Input` is the 32-octet SHA-256 digest of the message; the
+            /// implementation performs EMSA-PSS encoding. Signatures are
+            /// big-endian at the modulus length. Public keys are the
+            /// big-endian modulus followed by an 8-octet big-endian public
+            /// exponent.
+            ///
+            /// Implementations of [`Sign`](crate::Sign) for this marker must:
+            /// - derive the PSS salt and any blinding factor independently
+            ///   from `entropy` (or use an internal RNG) so published salt
+            ///   bytes are not reused for blinding;
+            /// - run private exponentiation in constant time (or blind it);
+            /// - verify the signature against the public key before returning
+            ///   it, returning an error with kind
+            ///   [`ErrorKind::Backend`](crate::ErrorKind::Backend) on fault;
+            /// - leave `signature` zeroed on any error.
+            $name
+        );
+        impl SigAlg for $name {
+            type Input = [u8; 32];
+            type PublicKey = [u8; $pub_len];
+            type Signature = [u8; $len];
+            type Entropy = [u8; 32];
+        }
+    };
+}
+
+rsa_pss_sha256!(RsaPss2048Sha256, 2048, 256, 264);
+rsa_pss_sha256!(RsaPss3072Sha256, 3072, 384, 392);
+rsa_pss_sha256!(RsaPss4096Sha256, 4096, 512, 520);

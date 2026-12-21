@@ -87,8 +87,8 @@ jobs:
           key: no-std-${{ matrix.target }}
       - run: cargo build --workspace --target ${{ matrix.target }}
 
-  # Host adapters are excluded from the root workspace because each builds for
-  # only one architecture.
+  # Host adapters are excluded from the root workspace because each targets a
+  # single host architecture or links a system library.
   host-adapters:
     name: impl/${{ matrix.target.crate }} [${{ matrix.target.os }}, ${{ matrix.toolchain }}]
     runs-on: ${{ matrix.target.os }}
@@ -100,6 +100,7 @@ jobs:
         target:
           - { crate: armv8, os: macos-latest }
           - { crate: armv8, os: ubuntu-24.04-arm }
+          - { crate: openssl, os: ubuntu-latest }
           - { crate: x86, os: ubuntu-latest }
     env:
       RUSTUP_TOOLCHAIN: ${{ matrix.toolchain }}
@@ -115,8 +116,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: impl/${{ matrix.target.crate }}
-      # Run fmt, clippy, and rustdoc on stable only; formatting rules and lint
-      # sets vary across toolchains.
+      # Formatting rules and lint sets vary across toolchains.
       - if: matrix.toolchain == 'stable'
         run: cargo fmt --manifest-path "$MANIFEST" -- --check
       - if: matrix.toolchain == 'stable'

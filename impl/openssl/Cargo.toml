@@ -1,0 +1,26 @@
+[package]
+name = "krabi-crypto-hal-openssl"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+description = "OpenSSL 3 adapter for krabi-crypto-hal CI and contract testing (non-production)."
+license = "Apache-2.0"
+
+# Standalone: links the system OpenSSL library.
+[workspace]
+
+[dependencies]
+krabi-crypto-hal = { path = "../../krabi-crypto-hal" }
+openssl = "0.10.83"
+zeroize = "1.8"
+
+[dev-dependencies]
+sha2 = "0.10"
+sha3 = "0.10"
+hkdf = "0.12"
+aes = "0.8"
+ed25519-dalek = "2"
+p256 = { version = "0.13", features = ["ecdsa"] }
+p384 = { version = "0.13", features = ["ecdsa"] }
+rsa = { version = "0.9", features = ["sha2"] }

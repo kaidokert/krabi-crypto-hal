@@ -2,6 +2,6 @@
 resolver = "3"
 members = ["krabi-crypto-hal"]
 
-# Each host adapter under impl/ targets one CPU architecture and defines its
-# own standalone workspace.
+# Each host adapter under impl/ targets one CPU architecture or links a system
+# library, and defines its own standalone workspace.
 exclude = ["impl"]
