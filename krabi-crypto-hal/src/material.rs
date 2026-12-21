@@ -1,15 +1,15 @@
 //! Algorithm-tagged wrappers for caller-held cryptographic material.
 //!
-//! A machine defines an inner type for its keys, signing keys, and hash
-//! states (for example, raw octets, an expanded schedule, a wrapped blob, a
-//! digest context, or a slot index). The wrapper carries the algorithm marker
-//! so that:
+//! A machine defines an inner type for its keys, ephemeral secrets, signing
+//! keys, and hash states (for example, raw octets, an expanded schedule, a
+//! wrapped blob, a digest context, or a slot index). The wrapper carries the
+//! algorithm marker so that:
 //!
 //! - material for one algorithm cannot be passed to another, even when a
 //!   machine uses the same inner type for both;
-//! - methods taking [`Key`], [`SigningKey`], or [`State`] can infer the
-//!   algorithm type parameter from the argument, which Rust cannot do through
-//!   an associated type alone.
+//! - methods taking [`Key`], [`Secret`], [`SigningKey`], or [`State`] can
+//!   infer the algorithm type parameter from the argument, which Rust cannot
+//!   do through an associated type alone.
 //!
 //! ```compile_fail
 //! use krabi_crypto_hal::Key;
@@ -19,8 +19,19 @@
 //! gcm_only(&key);
 //! ```
 //!
-//! None of [`Key`], [`SigningKey`], or [`State`] implements `Debug`,
-//! preventing accidental `#[derive(Debug)]` on structs that hold
+//! [`Secret`] is move-only regardless of `Inner`, so an ephemeral secret
+//! cannot be consumed twice:
+//!
+//! ```compile_fail
+//! use krabi_crypto_hal::Secret;
+//! use krabi_crypto_hal::alg::P256;
+//! let secret: Secret<P256, u8> = Secret::new(3);
+//! let first = secret;
+//! let second = secret;
+//! ```
+//!
+//! None of [`Key`], [`Secret`], [`SigningKey`], or [`State`] implements
+//! `Debug`, preventing accidental `#[derive(Debug)]` on structs that hold
 //! cryptographic material.
 //!
 //! # Disposal
@@ -31,6 +42,7 @@
 //! Material backed by a hardware resource is released through the machine
 //! with [`Aead::destroy_key`](crate::Aead::destroy_key),
 //! [`BlockCipherEnc::destroy_block_key`](crate::BlockCipherEnc::destroy_block_key),
+//! [`KeyExchange::discard_secret`](crate::KeyExchange::discard_secret),
 //! [`Sign::destroy_signing_key`](crate::Sign::destroy_signing_key), or
 //! [`Hash::discard_state`](crate::Hash::discard_state).
 
@@ -73,6 +85,11 @@ branded!(
     /// A symmetric key for algorithm `A`.
     Key,
     A
+);
+branded!(
+    /// A one-shot ephemeral secret for group `G`. Never `Clone` or `Copy`.
+    Secret,
+    G
 );
 branded!(
     /// A running hash state for algorithm `H`.

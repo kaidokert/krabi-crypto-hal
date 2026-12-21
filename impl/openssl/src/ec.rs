@@ -1,15 +1,83 @@
-//! ECDSA (P-256, P-384) and Ed25519 signing and verification.
+//! X25519, NIST P-256, and P-384 key exchange; ECDSA and Ed25519 signatures.
 
 use crate::{OpenSsl, OpenSslError, copy_exact};
-use krabi_crypto_hal::alg::{EcdsaP256, EcdsaP384, Ed25519};
-use krabi_crypto_hal::{ErrorKind, Sign, SignParams, SigningKey, Verify};
+use krabi_crypto_hal::alg::{EcdsaP256, EcdsaP384, Ed25519, P256, P384, X25519};
+use krabi_crypto_hal::{
+    ErrorKind, KeyExchange, KxParams, Secret, Sign, SignParams, SigningKey, Verify,
+};
 use openssl::bn::{BigNum, BigNumContext};
+use openssl::derive::Deriver;
 use openssl::ec::{EcGroup, EcKey, EcKeyRef, EcPoint, PointConversionForm};
 use openssl::ecdsa::EcdsaSig;
 use openssl::nid::Nid;
 use openssl::pkey::{Id, PKey, Private};
 use openssl::sign::{Signer, Verifier};
 use zeroize::Zeroize;
+
+impl KxParams<X25519> for OpenSsl {
+    /// OpenSSL X25519 private key, cleared by OpenSSL when freed.
+    type Secret = PKey<Private>;
+}
+
+impl KeyExchange<X25519> for OpenSsl {
+    /// Uses `entropy` directly as the X25519 private key.
+    fn generate(
+        &mut self,
+        entropy: &[u8; 32],
+        public: &mut [u8; 32],
+    ) -> Result<Secret<X25519, PKey<Private>>, OpenSslError> {
+        // OpenSSL applies RFC 7748 §5 clamping to raw X25519 private keys.
+        let key = PKey::private_key_from_raw_bytes(entropy, Id::X25519)?;
+        copy_exact(&key.raw_public_key()?, public)?;
+        Ok(Secret::new(key))
+    }
+
+    fn agree(
+        &mut self,
+        secret: Secret<X25519, PKey<Private>>,
+        peer: &[u8; 32],
+        shared: &mut [u8; 32],
+    ) -> Result<(), OpenSslError> {
+        let key = secret.into_inner();
+        let result = (|| {
+            let peer = PKey::public_key_from_raw_bytes(peer, Id::X25519)?;
+            let mut deriver = Deriver::new(&key)?;
+            deriver.set_peer(&peer)?;
+            // OpenSSL 3 reports an all-zero X25519 output via
+            // `PROV_R_FAILED_DURING_DERIVATION`.
+            let derived = match deriver.derive(shared) {
+                Ok(n) => n,
+                Err(stack)
+                    if stack.errors().iter().any(|e| {
+                        e.library() == Some("Provider routines")
+                            && e.reason() == Some("failed during derivation")
+                    }) =>
+                {
+                    return Err(OpenSslError::Library {
+                        kind: ErrorKind::InvalidInput,
+                        stack,
+                    });
+                }
+                Err(stack) => return Err(stack.into()),
+            };
+            if derived != 32 {
+                return Err(ErrorKind::Backend.into());
+            }
+            if shared
+                .iter()
+                .fold(0u8, |acc, &b| core::hint::black_box(acc | b))
+                == 0
+            {
+                return Err(ErrorKind::InvalidInput.into());
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            shared.zeroize();
+        }
+        result
+    }
+}
 
 struct Curve {
     group: EcGroup,
@@ -52,7 +120,8 @@ impl Curve {
     }
 
     // Check the curve equation first so invalid points return `Ok(None)`
-    // (`Verify` requires `Ok(false)`, not `Err` from `EcPoint::from_bytes`).
+    // instead of a backend `ErrorStack` from `EcPoint::from_bytes` (`Verify`
+    // maps `None` to `Ok(false)`, and `KeyExchange::agree` to `InvalidInput`).
     fn public_key(&self, xy: &[u8]) -> Result<Option<EcKey<openssl::pkey::Public>>, OpenSslError> {
         let (x, y) = xy.split_at(self.len);
         if !self.on_curve(x, y)? {
@@ -105,6 +174,36 @@ impl Curve {
         copy_exact(xy, out)
     }
 
+    fn generate(&self, entropy: &[u8], public: &mut [u8]) -> Result<PKey<Private>, OpenSslError> {
+        let key = self.private_key(entropy)?;
+        self.write_public(&key, public)?;
+        Ok(PKey::from_ec_key(key)?)
+    }
+
+    fn agree(
+        &self,
+        secret: PKey<Private>,
+        peer: &[u8],
+        shared: &mut [u8],
+    ) -> Result<(), OpenSslError> {
+        let result = (|| {
+            let peer = self
+                .public_key(peer)?
+                .ok_or(OpenSslError::Other(ErrorKind::InvalidInput))?;
+            let peer = PKey::from_ec_key(peer)?;
+            let mut deriver = Deriver::new(&secret)?;
+            deriver.set_peer(&peer)?;
+            if deriver.derive(shared)? != self.len {
+                return Err(ErrorKind::Backend.into());
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            shared.zeroize();
+        }
+        result
+    }
+
     fn sign(
         &self,
         key: &EcKeyRef<Private>,
@@ -154,8 +253,39 @@ impl Curve {
     }
 }
 
-macro_rules! nist_ecdsa {
-    ($sig:ty, $curve:ident, $import:ident, $len:literal, $point:literal) => {
+macro_rules! nist {
+    ($group:ty, $sig:ty, $curve:ident, $import:ident, $len:literal, $point:literal) => {
+        impl KxParams<$group> for OpenSsl {
+            /// OpenSSL EC private key, cleared by OpenSSL when freed.
+            type Secret = PKey<Private>;
+        }
+
+        impl KeyExchange<$group> for OpenSsl {
+            /// Uses `entropy` directly as the big-endian private scalar.
+            fn generate(
+                &mut self,
+                entropy: &[u8; $len],
+                public: &mut [u8; $point],
+            ) -> Result<Secret<$group, PKey<Private>>, OpenSslError> {
+                Curve::$curve()?.generate(entropy, public).map(Secret::new)
+            }
+
+            fn agree(
+                &mut self,
+                secret: Secret<$group, PKey<Private>>,
+                peer: &[u8; $point],
+                shared: &mut [u8; $len],
+            ) -> Result<(), OpenSslError> {
+                match Curve::$curve() {
+                    Ok(curve) => curve.agree(secret.into_inner(), peer, shared),
+                    Err(e) => {
+                        shared.zeroize();
+                        Err(e)
+                    }
+                }
+            }
+        }
+
         impl SignParams<$sig> for OpenSsl {
             /// OpenSSL EC private key, cleared by OpenSSL when freed.
             type SigningKey = EcKey<Private>;
@@ -213,8 +343,8 @@ macro_rules! nist_ecdsa {
     };
 }
 
-nist_ecdsa!(EcdsaP256, p256, import_ecdsa_p256_key, 32, 64);
-nist_ecdsa!(EcdsaP384, p384, import_ecdsa_p384_key, 48, 96);
+nist!(P256, EcdsaP256, p256, import_ecdsa_p256_key, 32, 64);
+nist!(P384, EcdsaP384, p384, import_ecdsa_p384_key, 48, 96);
 
 impl SignParams<Ed25519> for OpenSsl {
     /// OpenSSL Ed25519 private key, cleared by OpenSSL when freed.

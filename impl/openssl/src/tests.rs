@@ -4,15 +4,16 @@ use aes_gcm::aead::AeadInPlace;
 use ed25519_dalek::Signer as _;
 use krabi_crypto_hal::alg::{
     AeadAlg, Aes128, Aes128Gcm, ByteArray, ChaCha20Poly1305, EcdsaP256, EcdsaP384, Ed25519,
-    HashAlg, RsaPss2048Sha256, RsaPss3072Sha256, RsaPss4096Sha256, Sha3_256, Sha3_384, Sha3_512,
-    Sha256, Sha384, Sha512, SigAlg,
+    HashAlg, P256, P384, RsaPss2048Sha256, RsaPss3072Sha256, RsaPss4096Sha256, Sha3_256, Sha3_384,
+    Sha3_512, Sha256, Sha384, Sha512, SigAlg, X25519,
 };
 use krabi_crypto_hal::{
     Aead, AeadError, AeadImportKey, BlockCipherEnc, BlockImportKey, Error, ErrorKind, Hash,
-    HashSnapshot, Hkdf, Sign, SignParams, SigningKey, Verify,
+    HashSnapshot, Hkdf, KeyExchange, Secret, Sign, SignParams, SigningKey, Verify,
 };
 use openssl::pkey::{PKey, Private};
 use p256::ecdsa::signature::hazmat::PrehashVerifier;
+use p256::elliptic_curve::sec1::ToEncodedPoint;
 use rsa::pkcs1::DecodeRsaPrivateKey;
 use rsa::traits::{PrivateKeyParts, PublicKeyParts};
 use sha2::Digest;
@@ -357,6 +358,341 @@ fn aes128_blocks() {
     assert_eq!(blocks, expected);
     m.encrypt_blocks(&key, &mut []).unwrap();
     m.destroy_block_key(key).unwrap();
+}
+
+// RFC 7748 section 6.1.
+#[test]
+fn x25519_rfc7748() {
+    let mut m = OpenSsl::new();
+    let a: [u8; 32] = unhex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")
+        .try_into()
+        .unwrap();
+    let b: [u8; 32] = unhex("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb")
+        .try_into()
+        .unwrap();
+    let mut a_pub = [0u8; 32];
+    let a_secret: Secret<X25519, _> = m.generate(&a, &mut a_pub).unwrap();
+    assert_eq!(
+        a_pub[..],
+        unhex("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a")[..]
+    );
+    let mut b_pub = [0u8; 32];
+    let b_secret: Secret<X25519, _> = m.generate(&b, &mut b_pub).unwrap();
+    assert_eq!(
+        b_pub[..],
+        unhex("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f")[..]
+    );
+    let expected = unhex("4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742");
+    let mut shared = [0u8; 32];
+    m.agree(a_secret, &b_pub, &mut shared).unwrap();
+    assert_eq!(shared[..], expected[..]);
+
+    // RFC 7748 §5: the most significant bit of the peer's u-coordinate is masked.
+    let mut masked = a_pub;
+    masked[31] |= 0x80;
+    m.agree(b_secret, &masked, &mut shared).unwrap();
+    assert_eq!(shared[..], expected[..]);
+
+    // RFC 7748 §5: non-canonical u >= p reduces modulo p (u = p + 9 == 9, the base point).
+    for non_canonical in [
+        "f6ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        "f6ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+    ] {
+        let peer: [u8; 32] = unhex(non_canonical).try_into().unwrap();
+        let mut pub_check = [0u8; 32];
+        let secret: Secret<X25519, _> = m.generate(&a, &mut pub_check).unwrap();
+        let mut out = [0u8; 32];
+        m.agree(secret, &peer, &mut out).unwrap();
+        assert_eq!(out, a_pub);
+    }
+
+    let soft = x25519_dalek::StaticSecret::from(a);
+    assert_eq!(
+        soft.diffie_hellman(&x25519_dalek::PublicKey::from(b_pub))
+            .as_bytes()[..],
+        expected[..]
+    );
+
+    // Exercise every RFC 7748 §5 clamp bit: all-0 sets bit 254; all-0xff clears bits 0..3 and bit 255.
+    for raw in [[0u8; 32], [0xffu8; 32]] {
+        let mut pub_key = [0u8; 32];
+        let secret: Secret<X25519, _> = m.generate(&raw, &mut pub_key).unwrap();
+        let dalek = x25519_dalek::StaticSecret::from(raw);
+        assert_eq!(pub_key, x25519_dalek::PublicKey::from(&dalek).to_bytes());
+        let mut out = [0u8; 32];
+        m.agree(secret, &b_pub, &mut out).unwrap();
+        assert_eq!(
+            out,
+            dalek
+                .diffie_hellman(&x25519_dalek::PublicKey::from(b_pub))
+                .to_bytes()
+        );
+    }
+
+    let unused: Secret<X25519, _> = m.generate(&a, &mut a_pub).unwrap();
+    m.discard_secret(unused).unwrap();
+}
+
+#[test]
+fn x25519_rejects_low_order_points() {
+    let mut m = OpenSsl::new();
+    let low_order = [
+        "0000000000000000000000000000000000000000000000000000000000000000",
+        "0100000000000000000000000000000000000000000000000000000000000000",
+        "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800",
+        "5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157",
+        "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+    ];
+    for hex in low_order {
+        let base: [u8; 32] = unhex(hex).try_into().unwrap();
+        for msb in [0u8, 0x80] {
+            let mut peer = base;
+            peer[31] |= msb;
+            let mut public = [0u8; 32];
+            let secret: Secret<X25519, _> = m.generate(&[9; 32], &mut public).unwrap();
+            let mut shared = [0xaau8; 32];
+            assert_eq!(
+                kind(m.agree(secret, &peer, &mut shared)),
+                ErrorKind::InvalidInput
+            );
+            assert_eq!(shared, [0; 32]);
+        }
+    }
+    assert!(openssl::error::ErrorStack::get().errors().is_empty());
+}
+
+#[test]
+fn p256_agrees_with_software() {
+    let mut m = OpenSsl::new();
+    let entropy = [0x21u8; 32];
+    let mut public = [0u8; 64];
+    let secret: Secret<P256, _> = m.generate(&entropy, &mut public).unwrap();
+    let ours = p256::SecretKey::from_slice(&entropy).unwrap();
+    assert_eq!(
+        public[..],
+        ours.public_key().to_encoded_point(false).as_bytes()[1..]
+    );
+
+    let peer = p256::SecretKey::from_slice(&[0x5au8; 32]).unwrap();
+    let peer_pub = peer.public_key().to_encoded_point(false);
+    let mut shared = [0u8; 32];
+    m.agree(
+        secret,
+        peer_pub.as_bytes()[1..].try_into().unwrap(),
+        &mut shared,
+    )
+    .unwrap();
+    let expected =
+        p256::ecdh::diffie_hellman(peer.to_nonzero_scalar(), ours.public_key().as_affine());
+    assert_eq!(shared[..], expected.raw_secret_bytes()[..]);
+
+    // Boundary scalars (1 and n - 1) and leading-zero shared secret padding (x = 5).
+    let mut one = [0u8; 32];
+    one[31] = 1;
+    let mut n_minus_1: [u8; 32] =
+        unhex("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632550")
+            .try_into()
+            .unwrap();
+    let mut small_x_peer = [0u8; 64];
+    small_x_peer[31] = 5;
+    small_x_peer[32..].copy_from_slice(&unhex(
+        "459243b9aa581806fe913bce99817ade11ca503c64d9a3c533415c083248fbcc",
+    ));
+    let mut expected_small = [0u8; 32];
+    expected_small[31] = 5;
+    for scalar in [one, n_minus_1] {
+        let secret: Secret<P256, _> = m.generate(&scalar, &mut public).unwrap();
+        let mut padded = [0xaau8; 32];
+        m.agree(secret, &small_x_peer, &mut padded).unwrap();
+        assert_eq!(padded, expected_small);
+    }
+    n_minus_1[31] += 2; // n + 1
+    assert_eq!(
+        kind(KeyExchange::<P256>::generate(
+            &mut m,
+            &n_minus_1,
+            &mut public
+        )),
+        ErrorKind::InvalidInput
+    );
+}
+
+#[test]
+fn p384_agrees_with_software() {
+    let mut m = OpenSsl::new();
+    let entropy = [0x21u8; 48];
+    let mut public = [0u8; 96];
+    let secret: Secret<P384, _> = m.generate(&entropy, &mut public).unwrap();
+    let ours = p384::SecretKey::from_slice(&entropy).unwrap();
+    assert_eq!(
+        public[..],
+        ours.public_key().to_encoded_point(false).as_bytes()[1..]
+    );
+
+    let peer = p384::SecretKey::from_slice(&[0x5au8; 48]).unwrap();
+    let peer_pub = peer.public_key().to_encoded_point(false);
+    let mut shared = [0u8; 48];
+    m.agree(
+        secret,
+        peer_pub.as_bytes()[1..].try_into().unwrap(),
+        &mut shared,
+    )
+    .unwrap();
+    let expected =
+        p384::ecdh::diffie_hellman(peer.to_nonzero_scalar(), ours.public_key().as_affine());
+    assert_eq!(shared[..], expected.raw_secret_bytes()[..]);
+
+    // Boundary scalars (1 and n - 1) and leading-zero shared secret padding (x = 2).
+    let mut one = [0u8; 48];
+    one[47] = 1;
+    let mut n_minus_1: [u8; 48] = unhex(
+        "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52972",
+    )
+    .try_into()
+    .unwrap();
+    let mut small_x_peer = [0u8; 96];
+    small_x_peer[47] = 2;
+    small_x_peer[48..].copy_from_slice(&unhex(
+        "732152442fb6ee5c3e6ce1d920c059bc623563814d79042b903ce60f1d4487fccd450a86da03f3e6ed525d02017bfdb3",
+    ));
+    let mut expected_small = [0u8; 48];
+    expected_small[47] = 2;
+    for scalar in [one, n_minus_1] {
+        let secret: Secret<P384, _> = m.generate(&scalar, &mut public).unwrap();
+        let mut padded = [0xaau8; 48];
+        m.agree(secret, &small_x_peer, &mut padded).unwrap();
+        assert_eq!(padded, expected_small);
+    }
+    n_minus_1[47] += 2; // n + 1
+    assert_eq!(
+        kind(KeyExchange::<P384>::generate(
+            &mut m,
+            &n_minus_1,
+            &mut public
+        )),
+        ErrorKind::InvalidInput
+    );
+}
+
+#[test]
+fn nist_kx_rejects_bad_scalars_and_points() {
+    let mut m = OpenSsl::new();
+    let mut p256_pub = [0u8; 64];
+    assert_eq!(
+        kind(KeyExchange::<P256>::generate(
+            &mut m,
+            &[0; 32],
+            &mut p256_pub
+        )),
+        ErrorKind::InvalidInput
+    );
+    let p256_n = unhex("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551");
+    assert_eq!(
+        kind(KeyExchange::<P256>::generate(
+            &mut m,
+            &p256_n.try_into().unwrap(),
+            &mut p256_pub
+        )),
+        ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        kind(KeyExchange::<P256>::generate(
+            &mut m,
+            &[0xff; 32],
+            &mut p256_pub
+        )),
+        ErrorKind::InvalidInput
+    );
+
+    let mut p384_pub = [0u8; 96];
+    assert_eq!(
+        kind(KeyExchange::<P384>::generate(
+            &mut m,
+            &[0; 48],
+            &mut p384_pub
+        )),
+        ErrorKind::InvalidInput
+    );
+    let p384_n = unhex(
+        "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973",
+    );
+    assert_eq!(
+        kind(KeyExchange::<P384>::generate(
+            &mut m,
+            &p384_n.try_into().unwrap(),
+            &mut p384_pub
+        )),
+        ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        kind(KeyExchange::<P384>::generate(
+            &mut m,
+            &[0xff; 48],
+            &mut p384_pub
+        )),
+        ErrorKind::InvalidInput
+    );
+
+    // Both unreduced points satisfy y^2 == x^3 + ax + b (mod p), isolating the
+    // `x < p` and `y < p` checks from the curve equation check.
+    let mut unreduced_x_p256 = [0u8; 64];
+    unreduced_x_p256[..32].copy_from_slice(&unhex(
+        "ffffffff00000001000000000000000000000000ffffffffffffffffffffffff",
+    ));
+    unreduced_x_p256[32..].copy_from_slice(&unhex(
+        "66485c780e2f83d72433bd5d84a06bb6541c2af31dae871728bf856a174f93f4",
+    ));
+    let mut unreduced_y_p256 = [0u8; 64];
+    unreduced_y_p256[..32].copy_from_slice(&unhex(
+        "d7325d7646cd60d80a92738ceb345f844cffaf35841022cab176f692de8de1d7",
+    ));
+    unreduced_y_p256[32..].copy_from_slice(&unhex(
+        "ffffffff00000001000000000000000000000001000000000000000000000004",
+    ));
+    let unused_p256: Secret<P256, _> = m.generate(&[3; 32], &mut p256_pub).unwrap();
+    let mut off_curve_p256 = p256_pub;
+    off_curve_p256[63] ^= 1;
+    for bad in [off_curve_p256, unreduced_x_p256, unreduced_y_p256, [0; 64]] {
+        let secret: Secret<P256, _> = m.generate(&[3; 32], &mut p256_pub).unwrap();
+        let mut shared = [0xffu8; 32];
+        assert_eq!(
+            kind(m.agree(secret, &bad, &mut shared)),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(shared, [0; 32]);
+    }
+    m.discard_secret(unused_p256).unwrap();
+
+    let mut unreduced_x_p384 = [0u8; 96];
+    unreduced_x_p384[..48].copy_from_slice(&unhex(
+        "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000ffffffff",
+    ));
+    unreduced_x_p384[48..].copy_from_slice(&unhex(
+        "c306610fb0ae5a159cf45c06069f22a6c5eb3641c602d42dea2c4b4f75550793406d80d2b91ad54f9048bd487af1ade1",
+    ));
+    let mut unreduced_y_p384 = [0u8; 96];
+    unreduced_y_p384[..48].copy_from_slice(&unhex(
+        "2261b2bf605c22f2f3aef6338719b2c486388ad5240719a5257315969ef01ba27f0a104c89704773a81fdabee6ab5c78",
+    ));
+    unreduced_y_p384[48..].copy_from_slice(&unhex(
+        "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff000000000000000100000000",
+    ));
+    let unused_p384: Secret<P384, _> = m.generate(&[3; 48], &mut p384_pub).unwrap();
+    let mut off_curve_p384 = p384_pub;
+    off_curve_p384[95] ^= 1;
+    for bad in [off_curve_p384, unreduced_x_p384, unreduced_y_p384, [0; 96]] {
+        let secret: Secret<P384, _> = m.generate(&[3; 48], &mut p384_pub).unwrap();
+        let mut shared = [0xffu8; 48];
+        assert_eq!(
+            kind(m.agree(secret, &bad, &mut shared)),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(shared, [0; 48]);
+    }
+    m.discard_secret(unused_p384).unwrap();
+    assert!(openssl::error::ErrorStack::get().errors().is_empty());
 }
 
 #[test]

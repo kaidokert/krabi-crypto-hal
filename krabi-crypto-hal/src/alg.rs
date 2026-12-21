@@ -4,8 +4,8 @@
 //! machine can implement several algorithms (for example, AES-128-GCM and
 //! AES-128-CCM), and fixed-size algorithm inputs and outputs are `[u8; N]`
 //! arrays. The provided markers are uninhabited enums, and [`AeadAlg`],
-//! [`BlockAlg`], [`HashAlg`], and [`SigAlg`] are open traits so other crates
-//! can define additional algorithms.
+//! [`BlockAlg`], [`HashAlg`], [`DhAlg`], and [`SigAlg`] are open traits so
+//! other crates can define additional algorithms.
 
 mod sealed {
     pub trait Sealed {}
@@ -57,6 +57,16 @@ pub trait HashAlg {
     const BLOCK_LEN: usize;
     /// Digest output octet array.
     type Digest: ByteArray;
+}
+
+/// A Diffie-Hellman group.
+pub trait DhAlg {
+    /// Key-generation entropy octet array.
+    type Entropy: ByteArray;
+    /// Ephemeral public key octet array.
+    type Public: ByteArray;
+    /// Shared secret octet array.
+    type Shared: ByteArray;
 }
 
 /// A signature scheme.
@@ -190,6 +200,35 @@ impl HashAlg for Sha3_512 {
 }
 
 marker!(
+    /// X25519 (RFC 7748) with little-endian public keys and shared secrets.
+    ///
+    /// Implementations apply RFC 7748 §5 clamping in
+    /// [`KeyExchange::generate`](crate::KeyExchange::generate) and mask the
+    /// most significant bit of the peer's u-coordinate in
+    /// [`KeyExchange::agree`](crate::KeyExchange::agree).
+    X25519
+);
+impl DhAlg for X25519 {
+    type Entropy = [u8; 32];
+    type Public = [u8; 32];
+    type Shared = [u8; 32];
+}
+
+marker!(
+    /// NIST P-256 Diffie-Hellman group.
+    ///
+    /// Public keys are uncompressed affine `x || y` (big-endian, without the
+    /// `0x04` SEC1 prefix); the shared secret is the big-endian `x`
+    /// coordinate.
+    P256
+);
+impl DhAlg for P256 {
+    type Entropy = [u8; 32];
+    type Public = [u8; 64];
+    type Shared = [u8; 32];
+}
+
+marker!(
     /// ECDSA over NIST P-256 with a 32-octet prehash.
     ///
     /// Public keys are uncompressed affine `x || y` (big-endian, without the
@@ -201,6 +240,20 @@ impl SigAlg for EcdsaP256 {
     type PublicKey = [u8; 64];
     type Signature = [u8; 64];
     type Entropy = [u8; 32];
+}
+
+marker!(
+    /// NIST P-384 Diffie-Hellman group.
+    ///
+    /// Public keys are uncompressed affine `x || y` (big-endian, without the
+    /// `0x04` SEC1 prefix); the shared secret is the big-endian `x`
+    /// coordinate.
+    P384
+);
+impl DhAlg for P384 {
+    type Entropy = [u8; 48];
+    type Public = [u8; 96];
+    type Shared = [u8; 48];
 }
 
 marker!(
