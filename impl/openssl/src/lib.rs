@@ -13,12 +13,14 @@ mod ec;
 mod rsa;
 
 use krabi_crypto_hal::alg::{
-    Aes128, Aes128Gcm, ChaCha20Poly1305, Sha3_256, Sha3_384, Sha3_512, Sha256, Sha384, Sha512,
+    Aes128, Aes128Gcm, ChaCha20Poly1305, PublicExp, Sha3_256, Sha3_384, Sha3_512, Sha256, Sha384,
+    Sha512,
 };
 use krabi_crypto_hal::{
     Aead, AeadError, AeadImportKey, AeadParams, BlockCipherEnc, BlockImportKey, BlockParams, Error,
-    ErrorKind, ErrorType, Hash, HashParams, HashSnapshot, Hkdf, Key, State,
+    ErrorKind, ErrorType, Hash, HashParams, HashSnapshot, Hkdf, Key, ModExp, State,
 };
+use openssl::bn::{BigNum, BigNumContext};
 use openssl::cipher::{Cipher, CipherRef};
 use openssl::cipher_ctx::CipherCtx;
 use openssl::error::ErrorStack;
@@ -420,6 +422,49 @@ impl BlockCipherEnc<Aes128> for OpenSsl {
             flat.copy_from_slice(&scratch[..flat.len()]);
         }
         Ok(())
+    }
+}
+
+// OpenSSL's `BN_mod_exp` accepts empty slices, leading zeros, even moduli, and
+// `base >= modulus`; pre-check lengths before values to match `modular`.
+fn check_modexp_operands(
+    base: &[u8],
+    exponent: &[u8],
+    modulus: &[u8],
+    out: &[u8],
+) -> Result<c_int, OpenSslError> {
+    let width = modulus.len();
+    let fits = |operand: &[u8]| !operand.is_empty() && operand.len() <= width;
+    if width == 0 || out.len() != width || !fits(base) || !fits(exponent) {
+        return Err(ErrorKind::Length.into());
+    }
+    let width_i32 = c_int::try_from(width).map_err(|_| ErrorKind::Length)?;
+    if modulus[0] == 0
+        || modulus[width - 1] & 1 == 0
+        || modulus == [1]
+        || (base.len() == width && base >= modulus)
+    {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    Ok(width_i32)
+}
+
+impl ModExp<PublicExp> for OpenSsl {
+    fn exp(
+        &mut self,
+        base: &[u8],
+        exponent: &[u8],
+        modulus: &[u8],
+        out: &mut [u8],
+    ) -> Result<(), OpenSslError> {
+        let width = check_modexp_operands(base, exponent, modulus, out)?;
+        let n = BigNum::from_slice(modulus)?;
+        let b = BigNum::from_slice(base)?;
+        let e = BigNum::from_slice(exponent)?;
+        let mut ctx = BigNumContext::new()?;
+        let mut r = BigNum::new()?;
+        r.mod_exp(&b, &e, &n, &mut ctx)?;
+        copy_exact(&r.to_vec_padded(width)?, out)
     }
 }
 

@@ -3,13 +3,14 @@
 
 use krabi_crypto_hal::alg::{
     AeadAlg, Aes128, Aes128Ccm4, Aes128Ccm8, Aes128Gcm, BlockAlg, ByteArray, ChaCha20Poly1305,
-    DhAlg, EcdsaP256, EcdsaP384, Ed25519, HashAlg, P256, P384, RsaPss2048Sha256, RsaPss3072Sha256,
-    RsaPss4096Sha256, Sha3_256, Sha3_384, Sha3_512, Sha256, Sha384, Sha512, SigAlg, X25519,
+    DhAlg, EcdsaP256, EcdsaP384, Ed25519, HashAlg, P256, P384, PublicExp, RsaPss2048Sha256,
+    RsaPss3072Sha256, RsaPss4096Sha256, Sha3_256, Sha3_384, Sha3_512, Sha256, Sha384, Sha512,
+    SigAlg, X25519,
 };
 use krabi_crypto_hal::{
     Aead, AeadError, AeadImportKey, AeadParams, BlockCipherEnc, BlockImportKey, BlockParams,
     Error as _, ErrorKind, ErrorType, Hash, HashParams, HashSnapshot, Hkdf, Key, KeyExchange,
-    KxParams, Secret, Sign, SignParams, SigningKey, State, Verify,
+    KxParams, ModExp, Secret, Sign, SignParams, SigningKey, State, Verify,
 };
 
 #[derive(Default)]
@@ -236,6 +237,44 @@ impl KeyExchange<X25519> for Mock {
     }
 }
 
+// Single-octet arithmetic, enough to exercise the modular operand rules.
+fn mock_modexp(
+    base: &[u8],
+    exponent: &[u8],
+    modulus: &[u8],
+    out: &mut [u8],
+) -> Result<(), ErrorKind> {
+    let &[m] = modulus else {
+        return Err(ErrorKind::Length);
+    };
+    if out.len() != 1 || base.len() != 1 || exponent.len() != 1 {
+        return Err(ErrorKind::Length);
+    }
+    if m == 0 || m & 1 == 0 || m < 3 {
+        return Err(ErrorKind::InvalidInput);
+    }
+    let b = base[0];
+    if b >= m {
+        return Err(ErrorKind::InvalidInput);
+    }
+    let e = exponent[0];
+    let (b, m) = (u16::from(b), u16::from(m));
+    out[0] = (0..e).fold(1u16, |acc, _| acc * b % m) as u8;
+    Ok(())
+}
+
+impl ModExp<PublicExp> for Mock {
+    fn exp(
+        &mut self,
+        base: &[u8],
+        exponent: &[u8],
+        modulus: &[u8],
+        out: &mut [u8],
+    ) -> Result<(), ErrorKind> {
+        mock_modexp(base, exponent, modulus, out)
+    }
+}
+
 fn ccm8_roundtrip<E: Aead<Aes128Ccm8>>(
     engine: &mut E,
     key: &Key<Aes128Ccm8, E::Key>,
@@ -299,6 +338,16 @@ fn by_value_kx<G: DhAlg, E: KeyExchange<G>>(
     let mut shared = G::Shared::zeroed();
     engine.agree(secret, peer, &mut shared)?;
     Ok((public, shared))
+}
+
+fn by_value_modexp<E: ModExp<PublicExp>>(
+    mut engine: E,
+    base: &[u8],
+    exponent: &[u8],
+    modulus: &[u8],
+    out: &mut [u8],
+) -> Result<(), E::Error> {
+    engine.exp(base, exponent, modulus, out)
 }
 
 fn by_value_hkdf<E: Hkdf<Sha256>>(
@@ -624,6 +673,25 @@ impl KeyExchange<X25519> for Engine {
     }
 }
 
+impl ModExp<PublicExp> for Engine {
+    fn exp(
+        &mut self,
+        base: &[u8],
+        _: &[u8],
+        modulus: &[u8],
+        out: &mut [u8],
+    ) -> Result<(), EngineFault> {
+        if out.len() != modulus.len() {
+            return Err(EngineFault::Timeout);
+        }
+        if self.status != 0 {
+            return Err(EngineFault::Status(self.status));
+        }
+        out.copy_from_slice(base);
+        Ok(())
+    }
+}
+
 impl SignParams<Ed25519> for Engine {
     type SigningKey = ();
 }
@@ -665,6 +733,14 @@ fn a_driver_error_keeps_its_detail_and_reports_a_kind() {
     assert_eq!(
         engine.encrypt_block(&key, &mut [0; 16]),
         Err(EngineFault::Status(0x0d))
+    );
+    assert_eq!(
+        ModExp::<PublicExp>::exp(&mut engine, &[1], &[1], &[7], &mut [0; 1]),
+        Err(EngineFault::Status(0x0d))
+    );
+    assert_eq!(
+        ModExp::<PublicExp>::exp(&mut engine, &[1], &[1], &[7], &mut [0; 2]),
+        Err(EngineFault::Timeout)
     );
     engine.timeout = true;
     assert_eq!(
@@ -986,4 +1062,73 @@ fn two_groups_on_one_machine_and_by_value_generic() {
         by_value_kx::<P256, _>(Mock::default(), &[5; 32], &[2; 64]).unwrap();
     assert_eq!(pub_owned, [5; 64]);
     assert_eq!(shared_owned, [2 ^ 1; 32]);
+}
+
+#[test]
+fn modular_operand_rules_and_by_value_generic() {
+    let mut m = Mock::default();
+    let mut out = [0u8; 1];
+    ModExp::<PublicExp>::exp(&mut m, &[3], &[2], &[7], &mut out).unwrap();
+    assert_eq!(out, [2]);
+    // Exponents are magnitudes and may exceed the modulus.
+    ModExp::<PublicExp>::exp(&mut m, &[3], &[10], &[7], &mut out).unwrap();
+    assert_eq!(out, [4]);
+    ModExp::<PublicExp>::exp(&mut m, &[0], &[0], &[7], &mut out).unwrap();
+    assert_eq!(out, [1]);
+
+    out = [0];
+    by_value_modexp(&mut m, &[3], &[2], &[7], &mut out).unwrap();
+    assert_eq!(out, [2]);
+    out = [0];
+    by_value_modexp(Mock::default(), &[3], &[2], &[7], &mut out).unwrap();
+    assert_eq!(out, [2]);
+
+    assert_eq!(
+        ModExp::<PublicExp>::exp(&mut m, &[9], &[1], &[7], &mut out),
+        Err(ErrorKind::InvalidInput)
+    );
+    assert_eq!(
+        ModExp::<PublicExp>::exp(&mut m, &[7], &[1], &[7], &mut out),
+        Err(ErrorKind::InvalidInput)
+    );
+    assert_eq!(
+        ModExp::<PublicExp>::exp(&mut m, &[1], &[1], &[8], &mut out),
+        Err(ErrorKind::InvalidInput)
+    );
+    assert_eq!(
+        ModExp::<PublicExp>::exp(&mut m, &[0], &[1], &[1], &mut out),
+        Err(ErrorKind::InvalidInput)
+    );
+    assert_eq!(
+        ModExp::<PublicExp>::exp(&mut m, &[1], &[1], &[], &mut []),
+        Err(ErrorKind::Length)
+    );
+    assert_eq!(
+        ModExp::<PublicExp>::exp(&mut m, &[1], &[1], &[0x01, 0xf1], &mut [0; 2]),
+        Err(ErrorKind::Length)
+    );
+    assert_eq!(
+        ModExp::<PublicExp>::exp(&mut m, &[1], &[1], &[7], &mut [0; 2]),
+        Err(ErrorKind::Length)
+    );
+    assert_eq!(
+        ModExp::<PublicExp>::exp(&mut m, &[], &[1], &[7], &mut out),
+        Err(ErrorKind::Length)
+    );
+    assert_eq!(
+        ModExp::<PublicExp>::exp(&mut m, &[0, 1], &[1], &[7], &mut out),
+        Err(ErrorKind::Length)
+    );
+    assert_eq!(
+        ModExp::<PublicExp>::exp(&mut m, &[3], &[], &[7], &mut out),
+        Err(ErrorKind::Length)
+    );
+    assert_eq!(
+        ModExp::<PublicExp>::exp(&mut m, &[3], &[0, 1], &[7], &mut out),
+        Err(ErrorKind::Length)
+    );
+    assert_eq!(
+        ModExp::<PublicExp>::exp(&mut m, &[], &[1], &[8], &mut out),
+        Err(ErrorKind::Length)
+    );
 }
