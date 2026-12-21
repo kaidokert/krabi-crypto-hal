@@ -4,12 +4,12 @@ use aes_gcm::aead::AeadInPlace;
 use ed25519_dalek::Signer as _;
 use krabi_crypto_hal::alg::{
     AeadAlg, Aes128, Aes128Gcm, ByteArray, ChaCha20Poly1305, EcdsaP256, EcdsaP384, Ed25519,
-    HashAlg, P256, P384, RsaPss2048Sha256, RsaPss3072Sha256, RsaPss4096Sha256, Sha3_256, Sha3_384,
-    Sha3_512, Sha256, Sha384, Sha512, SigAlg, X25519,
+    HashAlg, P256, P384, PublicExp, RsaPss2048Sha256, RsaPss3072Sha256, RsaPss4096Sha256, Sha3_256,
+    Sha3_384, Sha3_512, Sha256, Sha384, Sha512, SigAlg, X25519,
 };
 use krabi_crypto_hal::{
     Aead, AeadError, AeadImportKey, BlockCipherEnc, BlockImportKey, Error, ErrorKind, Hash,
-    HashSnapshot, Hkdf, KeyExchange, Secret, Sign, SignParams, SigningKey, Verify,
+    HashSnapshot, Hkdf, KeyExchange, ModExp, Secret, Sign, SignParams, SigningKey, Verify,
 };
 use openssl::pkey::{PKey, Private};
 use p256::ecdsa::signature::hazmat::PrehashVerifier;
@@ -1021,4 +1021,116 @@ fn rsa_pss_4096() {
         generate_rsa_key(4096),
         OpenSsl::import_rsa_pss_4096_key,
     );
+}
+
+#[test]
+fn modexp_values() {
+    let mut m = OpenSsl::new();
+    let mut one_byte = [0xaau8; 1];
+    ModExp::<PublicExp>::exp(&mut m, &[2], &[3], &[3], &mut one_byte).unwrap();
+    assert_eq!(one_byte, [2]);
+
+    let mut out = [0xaau8; 2];
+    ModExp::<PublicExp>::exp(&mut m, &[4], &[13], &[0x01, 0xf1], &mut out).unwrap();
+    assert_eq!(u16::from_be_bytes(out), 445);
+    out.fill(0xaa);
+    ModExp::<PublicExp>::exp(&mut m, &[4], &[0, 13], &[0x01, 0xf1], &mut out).unwrap();
+    assert_eq!(u16::from_be_bytes(out), 445);
+    out.fill(0xaa);
+    ModExp::<PublicExp>::exp(&mut m, &[0, 4], &[0, 0], &[0x01, 0xf1], &mut out).unwrap();
+    assert_eq!(u16::from_be_bytes(out), 1);
+    out.fill(0xaa);
+    ModExp::<PublicExp>::exp(&mut m, &[0], &[0], &[0x01, 0xf1], &mut out).unwrap();
+    assert_eq!(u16::from_be_bytes(out), 1);
+    out.fill(0xaa);
+    ModExp::<PublicExp>::exp(&mut m, &[0], &[5], &[0x01, 0xf1], &mut out).unwrap();
+    assert_eq!(u16::from_be_bytes(out), 0);
+    // Non-zero base yielding 0 on a composite modulus (21^2 mod 441 = 0).
+    out.fill(0xaa);
+    ModExp::<PublicExp>::exp(&mut m, &[21], &[2], &[0x01, 0xb9], &mut out).unwrap();
+    assert_eq!(u16::from_be_bytes(out), 0);
+    // Exponent exceeding modulus and boundary base = modulus - 1.
+    out.fill(0xaa);
+    ModExp::<PublicExp>::exp(
+        &mut m,
+        &[0x01, 0xf0],
+        &[0x02, 0x01],
+        &[0x01, 0xf1],
+        &mut out,
+    )
+    .unwrap();
+    assert_eq!(u16::from_be_bytes(out), 0x01f0);
+    out.fill(0xaa);
+    ModExp::<PublicExp>::exp(
+        &mut m,
+        &[0x01, 0xf0],
+        &[0x02, 0x00],
+        &[0x01, 0xf1],
+        &mut out,
+    )
+    .unwrap();
+    assert_eq!(u16::from_be_bytes(out), 1);
+
+    let key = generate_rsa_key(2048);
+    let n = key.n().to_bytes_be();
+    let base = pattern(200);
+    let mut out = vec![0xaau8; 256];
+    ModExp::<PublicExp>::exp(&mut m, &base, &[1, 0, 1], &n, &mut out).unwrap();
+    let expected = rsa::BigUint::from_bytes_be(&base).modpow(key.e(), key.n());
+    assert_eq!(rsa::BigUint::from_bytes_be(&out), expected);
+
+    let mut padded = vec![0xaau8; 256];
+    ModExp::<PublicExp>::exp(&mut m, &[2], &[3], &n, &mut padded).unwrap();
+    assert!(padded[..255].iter().all(|&b| b == 0));
+    assert_eq!(padded[255], 8);
+
+    // Multi-word base exercises OpenSSL's `BN_mod_exp_mont` path rather than `BN_mod_exp_mont_word`.
+    padded.fill(0xaa);
+    ModExp::<PublicExp>::exp(&mut m, &base, &[0], &n, &mut padded).unwrap();
+    assert!(padded[..255].iter().all(|&b| b == 0));
+    assert_eq!(padded[255], 1);
+    padded.fill(0xaa);
+    ModExp::<PublicExp>::exp(&mut m, &[0; 256], &[1, 0, 1], &n, &mut padded).unwrap();
+    assert!(padded.iter().all(|&b| b == 0));
+}
+
+#[test]
+fn modexp_operand_rules() {
+    let mut m = OpenSsl::new();
+    let mut exp = |b: &[u8], e: &[u8], n: &[u8], out_len: usize| {
+        let mut out = vec![0u8; out_len];
+        kind(ModExp::<PublicExp>::exp(&mut m, b, e, n, &mut out))
+    };
+    assert_eq!(exp(&[1], &[1], &[], 0), ErrorKind::Length);
+    assert_eq!(exp(&[1], &[1], &[7], 0), ErrorKind::Length);
+    assert_eq!(exp(&[1], &[1], &[7], 2), ErrorKind::Length);
+    assert_eq!(exp(&[], &[1], &[7], 1), ErrorKind::Length);
+    assert_eq!(exp(&[1], &[], &[7], 1), ErrorKind::Length);
+    assert_eq!(exp(&[0, 1], &[1], &[7], 1), ErrorKind::Length);
+    assert_eq!(exp(&[1], &[0, 1], &[7], 1), ErrorKind::Length);
+    // Lengths are checked before values.
+    assert_eq!(exp(&[], &[1], &[8], 1), ErrorKind::Length);
+    assert_eq!(exp(&[0, 1], &[1], &[8], 1), ErrorKind::Length);
+    assert_eq!(exp(&[9], &[], &[7], 1), ErrorKind::Length);
+    assert_eq!(exp(&[1], &[0, 1], &[8], 1), ErrorKind::Length);
+    assert_eq!(exp(&[9], &[1], &[7], 2), ErrorKind::Length);
+    assert_eq!(exp(&[1], &[1], &[1], 2), ErrorKind::Length);
+    assert_eq!(exp(&[0, 1], &[1], &[0, 7], 1), ErrorKind::Length);
+    assert_eq!(exp(&[0], &[1], &[0], 1), ErrorKind::InvalidInput);
+    assert_eq!(exp(&[0], &[1], &[1], 1), ErrorKind::InvalidInput);
+    assert_eq!(exp(&[1], &[1], &[2], 1), ErrorKind::InvalidInput);
+    assert_eq!(exp(&[1], &[1], &[8], 1), ErrorKind::InvalidInput);
+    assert_eq!(exp(&[1], &[1], &[0x01, 0xf0], 2), ErrorKind::InvalidInput);
+    assert_eq!(exp(&[1], &[1], &[0, 7], 2), ErrorKind::InvalidInput);
+    assert_eq!(exp(&[7], &[1], &[7], 1), ErrorKind::InvalidInput);
+    assert_eq!(exp(&[9], &[1], &[7], 1), ErrorKind::InvalidInput);
+    assert_eq!(
+        exp(&[0x01, 0xf1], &[1], &[0x01, 0xf1], 2),
+        ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        exp(&[0x01, 0xf2], &[1], &[0x01, 0xf1], 2),
+        ErrorKind::InvalidInput
+    );
+    assert!(openssl::error::ErrorStack::get().errors().is_empty());
 }

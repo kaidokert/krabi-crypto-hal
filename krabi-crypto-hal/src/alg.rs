@@ -1,15 +1,19 @@
-//! Algorithm markers.
+//! Algorithm and capability markers.
 //!
-//! Each capability trait is parameterized by an algorithm marker so one
+//! Algorithm capability traits are parameterized by an algorithm marker so one
 //! machine can implement several algorithms (for example, AES-128-GCM and
 //! AES-128-CCM), and fixed-size algorithm inputs and outputs are `[u8; N]`
-//! arrays. The provided markers are uninhabited enums, and [`AeadAlg`],
+//! arrays. The provided markers are uninhabited enums; [`AeadAlg`],
 //! [`BlockAlg`], [`HashAlg`], [`DhAlg`], and [`SigAlg`] are open traits so
-//! other crates can define additional algorithms.
+//! other crates can define additional algorithms, while [`ExpKind`] is sealed
+//! for [`ModExp`](crate::ModExp).
 
 mod sealed {
     pub trait Sealed {}
     impl<const N: usize> Sealed for [u8; N] {}
+
+    pub trait ExpKindSealed {}
+    impl ExpKindSealed for super::PublicExp {}
 }
 
 /// A fixed-size octet array used for fixed-length algorithm inputs and
@@ -327,3 +331,15 @@ macro_rules! rsa_pss_sha256 {
 rsa_pss_sha256!(RsaPss2048Sha256, 2048, 256, 264);
 rsa_pss_sha256!(RsaPss3072Sha256, 3072, 384, 392);
 rsa_pss_sha256!(RsaPss4096Sha256, 4096, 512, 520);
+
+/// Exponent visibility marker for [`ModExp`](crate::ModExp).
+///
+/// Sealed; implemented only for [`PublicExp`].
+pub trait ExpKind: sealed::ExpKindSealed {}
+
+marker!(
+    /// Public exponent (for example, RSA verification and encryption). Running
+    /// time may depend on the exponent.
+    PublicExp
+);
+impl ExpKind for PublicExp {}

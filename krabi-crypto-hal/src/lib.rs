@@ -17,22 +17,23 @@
 //!
 //! # Algorithms as type parameters
 //!
-//! Each capability trait (such as [`Aead`], [`BlockCipherEnc`], [`Hash`],
-//! [`Hkdf`], [`KeyExchange`], [`Sign`], and [`Verify`]) is parameterized by an
-//! algorithm marker implementing [`alg::AeadAlg`], [`alg::BlockAlg`],
-//! [`alg::HashAlg`], [`alg::DhAlg`], or [`alg::SigAlg`]. One machine
-//! implements a trait once per supported algorithm, and fixed-size algorithm
-//! inputs and outputs are `[u8; N]` arrays. Material is wrapped with its
-//! algorithm marker ([`Key`], [`Secret`], [`SigningKey`], [`State`]),
-//! preventing cross-algorithm misuse and letting methods that take material
-//! infer the algorithm type parameter.
+//! Algorithm capability traits ([`Aead`], [`BlockCipherEnc`], [`Hash`],
+//! [`Hkdf`], [`KeyExchange`], [`Sign`], and [`Verify`]) are parameterized by
+//! an algorithm marker implementing [`alg::AeadAlg`], [`alg::BlockAlg`],
+//! [`alg::HashAlg`], [`alg::DhAlg`], or [`alg::SigAlg`]; [`ModExp`] is
+//! parameterized by an exponent-visibility marker implementing
+//! [`alg::ExpKind`]. One machine implements a trait once per supported
+//! algorithm, and fixed-size algorithm inputs and outputs are `[u8; N]`
+//! arrays. Material is wrapped with its algorithm marker ([`Key`], [`Secret`],
+//! [`SigningKey`], [`State`]), preventing cross-algorithm misuse and letting
+//! methods that take material infer the algorithm type parameter.
 //!
 //! # Capability levels
 //!
 //! Higher-level traits ([`Aead`], [`Hash`], [`Hkdf`], [`KeyExchange`],
 //! [`Sign`], [`Verify`]) expose complete algorithms. Primitives
-//! ([`BlockCipherEnc`]) expose a bare block-cipher core for building software
-//! modes.
+//! ([`BlockCipherEnc`], [`ModExp`]) expose bare block-cipher and modular
+//! exponentiation cores for building software modes and asymmetric schemes.
 //!
 //! # Buffer lifetime
 //!
@@ -53,6 +54,7 @@ pub mod error;
 pub mod hash;
 pub mod kx;
 pub mod material;
+pub mod modular;
 pub mod sign;
 
 pub use aead::{Aead, AeadImportKey, AeadParams};
@@ -61,4 +63,5 @@ pub use error::{AeadError, Error, ErrorKind, ErrorType};
 pub use hash::{Hash, HashParams, HashSnapshot, Hkdf};
 pub use kx::{KeyExchange, KxParams};
 pub use material::{Key, Secret, SigningKey, State};
+pub use modular::ModExp;
 pub use sign::{Sign, SignParams, Verify};
