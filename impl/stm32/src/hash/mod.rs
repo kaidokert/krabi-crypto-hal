@@ -201,6 +201,13 @@ fn hmac(
     out: &mut [u8; 32],
 ) -> Result<(), ErrorKind> {
     out.zeroize();
+    if parts.iter().all(|part| part.is_empty()) {
+        // The STM32 HASH peripheral's hardware HMAC state machine stalls
+        // (DCIS never sets) when the message phase has zero bytes. Fall back
+        // to plain hardware SHA-256 for empty messages:
+        // HMAC(K, "") = SHA-256((K ^ opad) || SHA-256(K ^ ipad)).
+        return hmac_empty(hash, key, out);
+    }
     hw::wait_idle(hash)?;
     let _reset = HashReset(hash);
     hw::init_hmac(hash, key.len() > 64);
@@ -218,6 +225,50 @@ fn hmac(
         out.zeroize();
     }
     result
+}
+
+fn sha256_one_shot(
+    hash: &pac::hash::RegisterBlock,
+    parts: &[&[u8]],
+    out: &mut [u8; 32],
+) -> Result<(), ErrorKind> {
+    let mut state = Sha256State::default();
+    for part in parts {
+        state.update_hardware(hash, part)?;
+    }
+    *out = state.finalize_hardware(hash)?;
+    Ok(())
+}
+
+fn hmac_empty(
+    hash: &pac::hash::RegisterBlock,
+    key: &[u8],
+    out: &mut [u8; 32],
+) -> Result<(), ErrorKind> {
+    let mut key_block = Zeroizing::new([0u8; SHA256_BLOCK_BYTES]);
+    if key.len() > SHA256_BLOCK_BYTES {
+        let mut hashed = Zeroizing::new([0u8; 32]);
+        sha256_one_shot(hash, &[key], &mut hashed)?;
+        key_block[..32].copy_from_slice(&hashed[..]);
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+
+    let mut pad = Zeroizing::new([0u8; SHA256_BLOCK_BYTES]);
+    for (p, &k) in pad.iter_mut().zip(key_block.iter()) {
+        *p = k ^ 0x36;
+    }
+    let mut inner = Zeroizing::new([0u8; 32]);
+    sha256_one_shot(hash, &[&pad[..]], &mut inner)?;
+
+    for (p, &k) in pad.iter_mut().zip(key_block.iter()) {
+        *p = k ^ 0x5c;
+    }
+    if let Err(error) = sha256_one_shot(hash, &[&pad[..], &inner[..]], out) {
+        out.zeroize();
+        return Err(error);
+    }
+    Ok(())
 }
 
 fn hmac_phase(hash: &pac::hash::RegisterBlock, parts: &[&[u8]]) -> Result<(), ErrorKind> {
