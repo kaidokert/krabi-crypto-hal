@@ -5,7 +5,8 @@
 //! capability boundaries. Drivers use their own type to preserve hardware
 //! error details and implement [`Error::kind`] to map to [`ErrorKind`] for
 //! generic callers (or use [`ErrorKind`] directly if no extra detail is
-//! needed).
+//! needed). Authenticated decryption ([`Aead::open`](crate::Aead::open))
+//! instead returns the opaque [`AeadError`].
 
 /// Coarse failure category returned by an operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,10 +71,33 @@ impl Error for ErrorKind {
 
 /// The error type of a machine, shared by every capability it implements.
 pub trait ErrorType {
-    /// Error type returned by this machine's trait methods.
+    /// Error type returned by this machine's trait methods, except
+    /// [`Aead::open`](crate::Aead::open) (which returns [`AeadError`]).
     type Error: Error;
 }
 
 impl<T: ErrorType + ?Sized> ErrorType for &mut T {
     type Error = T::Error;
+}
+
+/// Authenticated decryption failed.
+///
+/// Opaque by design: a forged tag, a busy engine, and a hardware fault all
+/// produce the same value so decryption errors do not act as a fault oracle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AeadError;
+
+impl core::fmt::Display for AeadError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("AEAD open failed")
+    }
+}
+
+impl core::error::Error for AeadError {}
+
+impl<E: Error> From<E> for AeadError {
+    #[inline]
+    fn from(_: E) -> Self {
+        AeadError
+    }
 }

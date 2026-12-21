@@ -12,12 +12,14 @@
 mod ec;
 mod rsa;
 
-use krabi_crypto_hal::alg::{Aes128, Sha3_256, Sha3_384, Sha3_512, Sha256, Sha384, Sha512};
-use krabi_crypto_hal::{
-    BlockCipherEnc, BlockImportKey, BlockParams, Error, ErrorKind, ErrorType, Hash, HashParams,
-    HashSnapshot, Hkdf, Key, State,
+use krabi_crypto_hal::alg::{
+    Aes128, Aes128Gcm, ChaCha20Poly1305, Sha3_256, Sha3_384, Sha3_512, Sha256, Sha384, Sha512,
 };
-use openssl::cipher::Cipher;
+use krabi_crypto_hal::{
+    Aead, AeadError, AeadImportKey, AeadParams, BlockCipherEnc, BlockImportKey, BlockParams, Error,
+    ErrorKind, ErrorType, Hash, HashParams, HashSnapshot, Hkdf, Key, State,
+};
+use openssl::cipher::{Cipher, CipherRef};
 use openssl::cipher_ctx::CipherCtx;
 use openssl::error::ErrorStack;
 use openssl::hash::{Hasher, MessageDigest};
@@ -274,6 +276,109 @@ macro_rules! hkdf {
 
 hkdf!(Sha256, MessageDigest::sha256(), 32);
 hkdf!(Sha384, MessageDigest::sha384(), 48);
+
+fn aead_seal(
+    cipher: &CipherRef,
+    key: &[u8],
+    nonce: &[u8],
+    aad: &[u8],
+    buf: &mut [u8],
+    tag: &mut [u8],
+) -> Result<(), OpenSslError> {
+    c_len(aad.len())?;
+    c_len(buf.len())?;
+    let mut ctx = CipherCtx::new()?;
+    ctx.encrypt_init(Some(cipher), Some(key), Some(nonce))?;
+    if !aad.is_empty() {
+        ctx.cipher_update(aad, None)?;
+    }
+    if !buf.is_empty() && ctx.cipher_update_inplace(buf, buf.len())? != buf.len() {
+        return Err(ErrorKind::Backend.into());
+    }
+    if ctx.cipher_final(&mut [])? != 0 {
+        return Err(ErrorKind::Backend.into());
+    }
+    ctx.tag(tag)?;
+    Ok(())
+}
+
+fn aead_open(
+    cipher: &CipherRef,
+    key: &[u8],
+    nonce: &[u8],
+    aad: &[u8],
+    buf: &mut [u8],
+    tag: &[u8],
+) -> Result<(), OpenSslError> {
+    c_len(aad.len())?;
+    c_len(buf.len())?;
+    let mut ctx = CipherCtx::new()?;
+    ctx.decrypt_init(Some(cipher), Some(key), Some(nonce))?;
+    ctx.set_tag(tag)?;
+    if !aad.is_empty() {
+        ctx.cipher_update(aad, None)?;
+    }
+    if !buf.is_empty() && ctx.cipher_update_inplace(buf, buf.len())? != buf.len() {
+        return Err(ErrorKind::Backend.into());
+    }
+    if ctx.cipher_final(&mut [])? != 0 {
+        return Err(ErrorKind::Backend.into());
+    }
+    Ok(())
+}
+
+macro_rules! aead {
+    ($alg:ty, $cipher:expr, $key:literal) => {
+        impl AeadParams<$alg> for OpenSsl {
+            /// Raw key octets, zeroized on drop.
+            type Key = Zeroizing<[u8; $key]>;
+        }
+
+        impl AeadImportKey<$alg> for OpenSsl {
+            fn import_key(
+                &mut self,
+                raw: &[u8; $key],
+            ) -> Result<Key<$alg, Zeroizing<[u8; $key]>>, OpenSslError> {
+                Ok(Key::new(Zeroizing::new(*raw)))
+            }
+        }
+
+        impl Aead<$alg> for OpenSsl {
+            fn seal(
+                &mut self,
+                key: &Key<$alg, Zeroizing<[u8; $key]>>,
+                nonce: &[u8; 12],
+                aad: &[u8],
+                buf: &mut [u8],
+                tag: &mut [u8; 16],
+            ) -> Result<(), OpenSslError> {
+                let result = aead_seal($cipher, &**key.as_inner(), nonce, aad, buf, tag);
+                if result.is_err() {
+                    tag.zeroize();
+                }
+                result
+            }
+
+            fn open(
+                &mut self,
+                key: &Key<$alg, Zeroizing<[u8; $key]>>,
+                nonce: &[u8; 12],
+                aad: &[u8],
+                buf: &mut [u8],
+                tag: &[u8; 16],
+            ) -> Result<(), AeadError> {
+                let result = aead_open($cipher, &**key.as_inner(), nonce, aad, buf, tag);
+                if result.is_err() {
+                    buf.zeroize();
+                }
+                result.map_err(AeadError::from)
+            }
+        }
+    };
+}
+
+aead!(Aes128Gcm, Cipher::aes_128_gcm(), 16);
+aead!(ChaCha20Poly1305, Cipher::chacha20_poly1305(), 32);
 
 impl BlockParams<Aes128> for OpenSsl {
     /// AES-128 key octets, zeroized on drop.
