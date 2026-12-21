@@ -5,31 +5,34 @@
 //! - **Machine**: a peripheral, a secure element on a bus, or a set of CPU
 //!   instructions. Traits operate on already-initialized machines and take
 //!   `&mut self` to model exclusive access to stateful hardware.
-//! - **Material**: keys ([`Key`]), signing keys ([`SigningKey`]), and running
-//!   hash states ([`State`]), wrapping driver-defined associated inner types
-//!   (`AeadParams::Key`, `BlockParams::Key`, `SignParams::SigningKey`,
+//! - **Material**: keys ([`Key`]), ephemeral secrets ([`Secret`]), signing
+//!   keys ([`SigningKey`]), and running hash states ([`State`]), wrapping
+//!   driver-defined associated inner types (`AeadParams::Key`,
+//!   `BlockParams::Key`, `KxParams::Secret`, `SignParams::SigningKey`,
 //!   `HashParams::State`). Where the hardware can export its context or
-//!   allocate multiple slots, several keys or hash states can be live while
-//!   the machine is borrowed for one operation at a time. A machine that does
-//!   not expose raw key bytes can use a wrapped blob or hardware slot index as
-//!   its inner type.
+//!   allocate multiple slots, several material handles can be live while the
+//!   machine is borrowed for one operation at a time. A machine that does not
+//!   expose raw key bytes can use a wrapped blob or hardware slot index as its
+//!   inner type.
 //!
 //! # Algorithms as type parameters
 //!
 //! Each capability trait (such as [`Aead`], [`BlockCipherEnc`], [`Hash`],
-//! [`Hkdf`], [`Sign`], and [`Verify`]) is parameterized by an algorithm marker
-//! implementing [`alg::AeadAlg`], [`alg::BlockAlg`], [`alg::HashAlg`], or
-//! [`alg::SigAlg`]. One machine implements a trait once per supported
-//! algorithm, and fixed-size algorithm inputs and outputs are `[u8; N]`
-//! arrays. Material is wrapped with its algorithm marker ([`Key`],
-//! [`SigningKey`], [`State`]), preventing cross-algorithm misuse and letting
-//! methods that take material infer the algorithm type parameter.
+//! [`Hkdf`], [`KeyExchange`], [`Sign`], and [`Verify`]) is parameterized by an
+//! algorithm marker implementing [`alg::AeadAlg`], [`alg::BlockAlg`],
+//! [`alg::HashAlg`], [`alg::DhAlg`], or [`alg::SigAlg`]. One machine
+//! implements a trait once per supported algorithm, and fixed-size algorithm
+//! inputs and outputs are `[u8; N]` arrays. Material is wrapped with its
+//! algorithm marker ([`Key`], [`Secret`], [`SigningKey`], [`State`]),
+//! preventing cross-algorithm misuse and letting methods that take material
+//! infer the algorithm type parameter.
 //!
 //! # Capability levels
 //!
-//! Higher-level traits ([`Aead`], [`Hash`], [`Hkdf`], [`Sign`], [`Verify`])
-//! expose complete algorithms. Primitives ([`BlockCipherEnc`]) expose a bare
-//! block-cipher core for building software modes.
+//! Higher-level traits ([`Aead`], [`Hash`], [`Hkdf`], [`KeyExchange`],
+//! [`Sign`], [`Verify`]) expose complete algorithms. Primitives
+//! ([`BlockCipherEnc`]) expose a bare block-cipher core for building software
+//! modes.
 //!
 //! # Buffer lifetime
 //!
@@ -48,6 +51,7 @@ pub mod alg;
 pub mod block;
 pub mod error;
 pub mod hash;
+pub mod kx;
 pub mod material;
 pub mod sign;
 
@@ -55,5 +59,6 @@ pub use aead::{Aead, AeadImportKey, AeadParams};
 pub use block::{BlockCipherEnc, BlockImportKey, BlockParams};
 pub use error::{AeadError, Error, ErrorKind, ErrorType};
 pub use hash::{Hash, HashParams, HashSnapshot, Hkdf};
-pub use material::{Key, SigningKey, State};
+pub use kx::{KeyExchange, KxParams};
+pub use material::{Key, Secret, SigningKey, State};
 pub use sign::{Sign, SignParams, Verify};

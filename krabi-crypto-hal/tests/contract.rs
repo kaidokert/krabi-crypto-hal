@@ -3,13 +3,13 @@
 
 use krabi_crypto_hal::alg::{
     AeadAlg, Aes128, Aes128Ccm4, Aes128Ccm8, Aes128Gcm, BlockAlg, ByteArray, ChaCha20Poly1305,
-    EcdsaP256, EcdsaP384, Ed25519, HashAlg, RsaPss2048Sha256, RsaPss3072Sha256, RsaPss4096Sha256,
-    Sha3_256, Sha3_384, Sha3_512, Sha256, Sha384, Sha512, SigAlg,
+    DhAlg, EcdsaP256, EcdsaP384, Ed25519, HashAlg, P256, P384, RsaPss2048Sha256, RsaPss3072Sha256,
+    RsaPss4096Sha256, Sha3_256, Sha3_384, Sha3_512, Sha256, Sha384, Sha512, SigAlg, X25519,
 };
 use krabi_crypto_hal::{
     Aead, AeadError, AeadImportKey, AeadParams, BlockCipherEnc, BlockImportKey, BlockParams,
-    Error as _, ErrorKind, ErrorType, Hash, HashParams, HashSnapshot, Hkdf, Key, Sign, SignParams,
-    SigningKey, State, Verify,
+    Error as _, ErrorKind, ErrorType, Hash, HashParams, HashSnapshot, Hkdf, Key, KeyExchange,
+    KxParams, Secret, Sign, SignParams, SigningKey, State, Verify,
 };
 
 #[derive(Default)]
@@ -167,6 +167,75 @@ impl Hkdf<Sha256> for Mock {
     }
 }
 
+impl KxParams<P256> for Mock {
+    type Secret = u8;
+}
+
+impl KeyExchange<P256> for Mock {
+    fn generate(
+        &mut self,
+        entropy: &[u8; 32],
+        public: &mut [u8; 64],
+    ) -> Result<Secret<P256, u8>, ErrorKind> {
+        if entropy == &[0; 32] {
+            return Err(ErrorKind::InvalidInput);
+        }
+        if self.slots_in_use == 2 {
+            return Err(ErrorKind::NoSlot);
+        }
+        self.slots_in_use += 1;
+        public.fill(entropy[0]);
+        Ok(Secret::new(self.slots_in_use))
+    }
+
+    fn agree(
+        &mut self,
+        secret: Secret<P256, u8>,
+        peer: &[u8; 64],
+        shared: &mut [u8; 32],
+    ) -> Result<(), ErrorKind> {
+        self.slots_in_use -= 1;
+        if peer == &[0xff; 64] {
+            return Err(ErrorKind::InvalidInput);
+        }
+        shared.fill(peer[0] ^ secret.into_inner());
+        Ok(())
+    }
+
+    fn discard_secret(&mut self, _secret: Secret<P256, u8>) -> Result<(), ErrorKind> {
+        self.slots_in_use -= 1;
+        Ok(())
+    }
+}
+
+impl KxParams<X25519> for Mock {
+    type Secret = [u8; 32];
+}
+
+impl KeyExchange<X25519> for Mock {
+    fn generate(
+        &mut self,
+        entropy: &[u8; 32],
+        public: &mut [u8; 32],
+    ) -> Result<Secret<X25519, [u8; 32]>, ErrorKind> {
+        *public = *entropy;
+        Ok(Secret::new(*entropy))
+    }
+
+    fn agree(
+        &mut self,
+        secret: Secret<X25519, [u8; 32]>,
+        peer: &[u8; 32],
+        shared: &mut [u8; 32],
+    ) -> Result<(), ErrorKind> {
+        let secret = secret.into_inner();
+        for ((s, a), b) in shared.iter_mut().zip(secret).zip(peer) {
+            *s = a ^ b;
+        }
+        Ok(())
+    }
+}
+
 fn ccm8_roundtrip<E: Aead<Aes128Ccm8>>(
     engine: &mut E,
     key: &Key<Aes128Ccm8, E::Key>,
@@ -218,6 +287,18 @@ fn by_value_block<E: BlockImportKey<Aes128>>(
     let key = engine.import_block_key(raw_key)?;
     engine.encrypt_block(&key, block)?;
     engine.destroy_block_key(key)
+}
+
+fn by_value_kx<G: DhAlg, E: KeyExchange<G>>(
+    mut engine: E,
+    entropy: &G::Entropy,
+    peer: &G::Public,
+) -> Result<(G::Public, G::Shared), E::Error> {
+    let mut public = G::Public::zeroed();
+    let secret = engine.generate(entropy, &mut public)?;
+    let mut shared = G::Shared::zeroed();
+    engine.agree(secret, peer, &mut shared)?;
+    Ok((public, shared))
 }
 
 fn by_value_hkdf<E: Hkdf<Sha256>>(
@@ -394,6 +475,13 @@ fn algorithm_sizes() {
     assert_eq!(hash_sizes::<Sha3_384>(), (48, 104));
     assert_eq!(hash_sizes::<Sha3_512>(), (64, 72));
 
+    fn group_sizes<G: DhAlg>() -> (usize, usize, usize) {
+        (G::Entropy::LEN, G::Public::LEN, G::Shared::LEN)
+    }
+    assert_eq!(group_sizes::<X25519>(), (32, 32, 32));
+    assert_eq!(group_sizes::<P256>(), (32, 64, 32));
+    assert_eq!(group_sizes::<P384>(), (48, 96, 48));
+
     fn fixed_sig_sizes<S: SigAlg<Input: ByteArray>>() -> (usize, usize, usize, usize) {
         (
             S::Input::LEN,
@@ -511,6 +599,31 @@ impl Aead<Aes128Gcm> for Engine {
     }
 }
 
+impl KxParams<X25519> for Engine {
+    type Secret = ();
+}
+
+impl KeyExchange<X25519> for Engine {
+    fn generate(
+        &mut self,
+        _: &[u8; 32],
+        public: &mut [u8; 32],
+    ) -> Result<Secret<X25519, ()>, EngineFault> {
+        public.fill(0);
+        Ok(Secret::new(()))
+    }
+
+    fn agree(
+        &mut self,
+        _: Secret<X25519, ()>,
+        _: &[u8; 32],
+        shared: &mut [u8; 32],
+    ) -> Result<(), EngineFault> {
+        shared.fill(0);
+        Ok(())
+    }
+}
+
 impl SignParams<Ed25519> for Engine {
     type SigningKey = ();
 }
@@ -546,6 +659,7 @@ fn a_driver_error_keeps_its_detail_and_reports_a_kind() {
     let key = Key::new(());
     assert_eq!(engine.encrypt_blocks(&key, &mut []), Ok(()));
     assert_eq!(engine.destroy_key(Key::<Aes128Gcm, _>::new(())), Ok(()));
+    assert_eq!(engine.discard_secret(Secret::<X25519, _>::new(())), Ok(()));
     assert_eq!(engine.destroy_signing_key(SigningKey::new(())), Ok(()));
     assert_eq!(encrypt_one(&mut engine, &key), Err(ErrorKind::Backend));
     assert_eq!(
@@ -826,4 +940,50 @@ fn rsa_signs_by_key_width_and_zeros_signature_on_fault() {
         Err(ErrorKind::Backend)
     );
     assert_eq!(sig, [0; 256]);
+}
+
+#[test]
+fn abandoned_secret_releases_its_slot() {
+    let mut m = Mock::default();
+    let mut public = [0u8; 64];
+    let refused: Result<Secret<P256, _>, _> = m.generate(&[0; 32], &mut public);
+    assert_eq!(refused.err(), Some(ErrorKind::InvalidInput));
+
+    let a: Secret<P256, _> = m.generate(&[1; 32], &mut public).unwrap();
+    let b: Secret<P256, _> = m.generate(&[2; 32], &mut public).unwrap();
+    let full: Result<Secret<P256, _>, _> = m.generate(&[3; 32], &mut public);
+    assert_eq!(full.err(), Some(ErrorKind::NoSlot));
+
+    <&mut Mock as KeyExchange<P256>>::discard_secret(&mut &mut m, a).unwrap();
+    let c: Secret<P256, _> = m.generate(&[3; 32], &mut public).unwrap();
+    let mut shared = [0u8; 32];
+    assert_eq!(
+        m.agree(b, &[0xff; 64], &mut shared),
+        Err(ErrorKind::InvalidInput)
+    );
+    assert_eq!(m.slots_in_use, 1);
+    m.agree(c, &[0; 64], &mut shared).unwrap();
+    assert_eq!(m.slots_in_use, 0);
+}
+
+#[test]
+fn two_groups_on_one_machine_and_by_value_generic() {
+    let mut m = Mock::default();
+    let mut p256_public = [0u8; 64];
+    let mut x_public = [0u8; 32];
+    let p: Secret<P256, _> = m.generate(&[5; 32], &mut p256_public).unwrap();
+    let x: Secret<X25519, _> = m.generate(&[6; 32], &mut x_public).unwrap();
+    let mut shared = [0u8; 32];
+    m.agree(x, &[1; 32], &mut shared).unwrap();
+    assert_eq!(shared, [7; 32]);
+    m.agree(p, &[0; 64], &mut shared).unwrap();
+    assert_eq!(m.slots_in_use, 0);
+
+    let (pub_ref, shared_ref) = by_value_kx::<X25519, _>(&mut m, &[6; 32], &[1; 32]).unwrap();
+    assert_eq!(pub_ref, [6; 32]);
+    assert_eq!(shared_ref, [7; 32]);
+    let (pub_owned, shared_owned) =
+        by_value_kx::<P256, _>(Mock::default(), &[5; 32], &[2; 64]).unwrap();
+    assert_eq!(pub_owned, [5; 64]);
+    assert_eq!(shared_owned, [2 ^ 1; 32]);
 }
