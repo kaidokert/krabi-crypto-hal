@@ -2,18 +2,20 @@
 //! implementations.
 
 use krabi_crypto_hal::alg::{
-    Aes128, BlockAlg, ByteArray, EcdsaP256, EcdsaP384, Ed25519, HashAlg, RsaPss2048Sha256,
-    RsaPss3072Sha256, RsaPss4096Sha256, Sha3_256, Sha3_384, Sha3_512, Sha256, Sha384, Sha512,
-    SigAlg,
+    AeadAlg, Aes128, Aes128Ccm4, Aes128Ccm8, Aes128Gcm, BlockAlg, ByteArray, ChaCha20Poly1305,
+    EcdsaP256, EcdsaP384, Ed25519, HashAlg, RsaPss2048Sha256, RsaPss3072Sha256, RsaPss4096Sha256,
+    Sha3_256, Sha3_384, Sha3_512, Sha256, Sha384, Sha512, SigAlg,
 };
 use krabi_crypto_hal::{
-    BlockCipherEnc, BlockImportKey, BlockParams, Error as _, ErrorKind, ErrorType, Hash,
-    HashParams, HashSnapshot, Hkdf, Key, Sign, SignParams, SigningKey, State, Verify,
+    Aead, AeadError, AeadImportKey, AeadParams, BlockCipherEnc, BlockImportKey, BlockParams,
+    Error as _, ErrorKind, ErrorType, Hash, HashParams, HashSnapshot, Hkdf, Key, Sign, SignParams,
+    SigningKey, State, Verify,
 };
 
 #[derive(Default)]
 struct Mock {
     slots_in_use: u8,
+    calls: u32,
     open_hashes: u8,
     fail_update: bool,
 }
@@ -21,6 +23,66 @@ struct Mock {
 impl ErrorType for Mock {
     type Error = ErrorKind;
 }
+
+// One inner key type for three modes: the algorithm tag distinguishes them.
+macro_rules! aead_mode {
+    ($alg:ty, $id:expr) => {
+        impl AeadParams<$alg> for Mock {
+            type Key = [u8; 16];
+        }
+        impl Aead<$alg> for Mock {
+            fn seal(
+                &mut self,
+                key: &Key<$alg, [u8; 16]>,
+                nonce: &<$alg as AeadAlg>::Nonce,
+                _aad: &[u8],
+                buf: &mut [u8],
+                tag: &mut <$alg as AeadAlg>::Tag,
+            ) -> Result<(), ErrorKind> {
+                self.calls += 1;
+                if self.fail_update {
+                    tag.fill(0);
+                    return Err(ErrorKind::Backend);
+                }
+                for b in buf.iter_mut() {
+                    *b ^= key.as_inner()[0] ^ nonce[0];
+                }
+                tag.fill($id);
+                Ok(())
+            }
+            fn open(
+                &mut self,
+                key: &Key<$alg, [u8; 16]>,
+                nonce: &<$alg as AeadAlg>::Nonce,
+                _aad: &[u8],
+                buf: &mut [u8],
+                tag: &<$alg as AeadAlg>::Tag,
+            ) -> Result<(), AeadError> {
+                if tag.iter().any(|&t| t != $id) {
+                    buf.fill(0);
+                    return Err(AeadError);
+                }
+                for b in buf.iter_mut() {
+                    *b ^= key.as_inner()[0] ^ nonce[0];
+                }
+                Ok(())
+            }
+            fn destroy_key(&mut self, _key: Key<$alg, [u8; 16]>) -> Result<(), ErrorKind> {
+                self.slots_in_use -= 1;
+                Ok(())
+            }
+        }
+        impl AeadImportKey<$alg> for Mock {
+            fn import_key(&mut self, raw: &[u8; 16]) -> Result<Key<$alg, [u8; 16]>, ErrorKind> {
+                self.slots_in_use += 1;
+                Ok(Key::new(*raw))
+            }
+        }
+    };
+}
+aead_mode!(Aes128Gcm, 1);
+aead_mode!(Aes128Ccm8, 8);
+aead_mode!(Aes128Ccm4, 4);
 
 impl BlockParams<Aes128> for Mock {
     type Key = [u8; 16];
@@ -105,8 +167,43 @@ impl Hkdf<Sha256> for Mock {
     }
 }
 
+fn ccm8_roundtrip<E: Aead<Aes128Ccm8>>(
+    engine: &mut E,
+    key: &Key<Aes128Ccm8, E::Key>,
+    buf: &mut [u8],
+) -> Result<(), ErrorKind> {
+    let nonce = [7u8; 13];
+    let mut tag = [0u8; 8];
+    engine
+        .seal(key, &nonce, &[], buf, &mut tag)
+        .map_err(|e| e.kind())?;
+    engine
+        .open(key, &nonce, &[], buf, &tag)
+        .map_err(|_| ErrorKind::Backend)
+}
+
 // Take `E` by value so callers can pass either an owned machine or `&mut M`
 // through the blanket impl.
+fn by_value_aead<E: AeadImportKey<Aes128Ccm8>>(
+    mut engine: E,
+    raw_key: &[u8; 16],
+    buf: &mut [u8],
+) -> Result<(), ErrorKind> {
+    let key = engine.import_key(raw_key).map_err(|e| e.kind())?;
+    let nonce = [7u8; 13];
+    let mut tag = [0u8; 8];
+    let res = engine
+        .seal(&key, &nonce, &[], buf, &mut tag)
+        .map_err(|e| e.kind())
+        .and_then(|()| {
+            engine
+                .open(&key, &nonce, &[], buf, &tag)
+                .map_err(|_| ErrorKind::Backend)
+        });
+    engine.destroy_key(key).map_err(|e| e.kind())?;
+    res
+}
+
 fn by_value_hash<E: Hash<Sha256>>(mut engine: E, data: &[u8]) -> Result<[u8; 32], E::Error> {
     let mut out = [0u8; 32];
     engine.digest(data, &mut out)?;
@@ -139,6 +236,80 @@ fn expected_digest(sum: u32) -> [u8; 32] {
     let mut out = [0u8; 32];
     out[..4].copy_from_slice(&sum.to_be_bytes());
     out
+}
+
+#[test]
+fn aead_modes_resolve_from_the_key_alone() {
+    let mut m = Mock::default();
+    let gcm: Key<Aes128Gcm, _> = m.import_key(&[1; 16]).unwrap();
+    let ccm8: Key<Aes128Ccm8, _> = m.import_key(&[2; 16]).unwrap();
+    let ccm4: Key<Aes128Ccm4, _> = m.import_key(&[3; 16]).unwrap();
+    let mut buf = *b"frame";
+
+    let mut t16 = [0u8; 16];
+    m.seal(&gcm, &[0; 12], &[], &mut buf, &mut t16).unwrap();
+    let mut t8 = [0u8; 8];
+    m.seal(&ccm8, &[0; 13], &[], &mut buf, &mut t8).unwrap();
+    let mut t4 = [0u8; 4];
+    m.seal(&ccm4, &[0; 13], &[], &mut buf, &mut t4).unwrap();
+
+    assert_eq!((t16[0], t8[0], t4[0]), (1, 8, 4));
+    assert_eq!(m.calls, 3);
+
+    let mut via_ref = *b"payload";
+    by_value_aead(&mut m, &[4; 16], &mut via_ref).unwrap();
+    assert_eq!(&via_ref, b"payload");
+    let mut owned = *b"payload";
+    by_value_aead(Mock::default(), &[4; 16], &mut owned).unwrap();
+    assert_eq!(&owned, b"payload");
+
+    m.destroy_key(gcm).unwrap();
+    m.destroy_key(ccm8).unwrap();
+    m.destroy_key(ccm4).unwrap();
+    assert_eq!(m.slots_in_use, 0);
+}
+
+#[test]
+fn many_aead_keys_one_machine() {
+    let mut m = Mock::default();
+    let keys: [Key<Aes128Ccm8, _>; 4] =
+        core::array::from_fn(|i| m.import_key(&[i as u8 + 1; 16]).unwrap());
+    for key in &keys {
+        let mut buf = *b"payload";
+        ccm8_roundtrip(&mut m, key, &mut buf).unwrap();
+        assert_eq!(&buf, b"payload");
+    }
+    for key in keys {
+        m.destroy_key(key).unwrap();
+    }
+    assert_eq!(m.slots_in_use, 0);
+}
+
+#[test]
+fn aead_failures_wipe_outputs_and_return_opaque_error() {
+    let mut m = Mock::default();
+    let key: Key<Aes128Gcm, _> = m.import_key(&[1; 16]).unwrap();
+    let mut buf = *b"secret";
+    assert_eq!(
+        m.open(&key, &[0; 12], &[], &mut buf, &[0xff; 16]),
+        Err(AeadError)
+    );
+    assert_eq!(buf, [0; 6]);
+
+    m.fail_update = true;
+    let mut tag = [0xaa; 16];
+    assert_eq!(
+        m.seal(&key, &[0; 12], &[], &mut buf, &mut tag),
+        Err(ErrorKind::Backend)
+    );
+    assert_eq!(tag, [0; 16]);
+    m.destroy_key(key).unwrap();
+
+    let err = AeadError::from(EngineFault::Timeout);
+    let copied = err;
+    assert_eq!(copied, err);
+    let dyn_err: &dyn core::error::Error = &err;
+    assert!(!format!("{dyn_err}").is_empty());
 }
 
 #[test]
@@ -205,9 +376,16 @@ fn algorithm_sizes() {
         assert_eq!(H::Digest::zeroed().as_ref().len(), H::Digest::LEN);
         (H::Digest::LEN, H::BLOCK_LEN)
     }
+    fn aead_sizes<A: AeadAlg>() -> (usize, usize, usize) {
+        (A::KeyBytes::LEN, A::Nonce::LEN, A::Tag::LEN)
+    }
     fn block_sizes<B: BlockAlg>() -> (usize, usize) {
         (B::KeyBytes::LEN, B::Block::LEN)
     }
+    assert_eq!(aead_sizes::<Aes128Gcm>(), (16, 12, 16));
+    assert_eq!(aead_sizes::<Aes128Ccm8>(), (16, 13, 8));
+    assert_eq!(aead_sizes::<Aes128Ccm4>(), (16, 13, 4));
+    assert_eq!(aead_sizes::<ChaCha20Poly1305>(), (32, 12, 16));
     assert_eq!(block_sizes::<Aes128>(), (16, 16));
     assert_eq!(hash_sizes::<Sha256>(), (32, 64));
     assert_eq!(hash_sizes::<Sha384>(), (48, 128));
@@ -304,6 +482,35 @@ fn encrypt_one<E: BlockCipherEnc<Aes128>>(
     machine.encrypt_block(key, &mut block).map_err(|e| e.kind())
 }
 
+impl AeadParams<Aes128Gcm> for Engine {
+    type Key = ();
+}
+
+impl Aead<Aes128Gcm> for Engine {
+    fn seal(
+        &mut self,
+        _: &Key<Aes128Gcm, ()>,
+        _: &[u8; 12],
+        _: &[u8],
+        _: &mut [u8],
+        tag: &mut [u8; 16],
+    ) -> Result<(), EngineFault> {
+        tag.fill(0);
+        Ok(())
+    }
+
+    fn open(
+        &mut self,
+        _: &Key<Aes128Gcm, ()>,
+        _: &[u8; 12],
+        _: &[u8],
+        _: &mut [u8],
+        _: &[u8; 16],
+    ) -> Result<(), AeadError> {
+        Ok(())
+    }
+}
+
 impl SignParams<Ed25519> for Engine {
     type SigningKey = ();
 }
@@ -338,6 +545,7 @@ fn a_driver_error_keeps_its_detail_and_reports_a_kind() {
     };
     let key = Key::new(());
     assert_eq!(engine.encrypt_blocks(&key, &mut []), Ok(()));
+    assert_eq!(engine.destroy_key(Key::<Aes128Gcm, _>::new(())), Ok(()));
     assert_eq!(engine.destroy_signing_key(SigningKey::new(())), Ok(()));
     assert_eq!(encrypt_one(&mut engine, &key), Err(ErrorKind::Backend));
     assert_eq!(

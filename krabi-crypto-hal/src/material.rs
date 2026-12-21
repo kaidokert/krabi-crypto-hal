@@ -12,11 +12,11 @@
 //!   an associated type alone.
 //!
 //! ```compile_fail
-//! use krabi_crypto_hal::State;
-//! use krabi_crypto_hal::alg::{Sha256, Sha512};
-//! fn sha256_only(_: &State<Sha256, [u8; 32]>) {}
-//! let state: State<Sha512, [u8; 32]> = State::new([0; 32]);
-//! sha256_only(&state);
+//! use krabi_crypto_hal::Key;
+//! use krabi_crypto_hal::alg::{Aes128Ccm8, Aes128Gcm};
+//! fn gcm_only(_: &Key<Aes128Gcm, [u8; 16]>) {}
+//! let key: Key<Aes128Ccm8, [u8; 16]> = Key::new([0; 16]);
+//! gcm_only(&key);
 //! ```
 //!
 //! None of [`Key`], [`SigningKey`], or [`State`] implements `Debug`,
@@ -29,7 +29,8 @@
 //! bytes) and add no memory erasure of their own on drop. Any inner type
 //! holding secret octets in RAM must erase them in its `Drop` implementation.
 //! Material backed by a hardware resource is released through the machine
-//! with [`BlockCipherEnc::destroy_block_key`](crate::BlockCipherEnc::destroy_block_key),
+//! with [`Aead::destroy_key`](crate::Aead::destroy_key),
+//! [`BlockCipherEnc::destroy_block_key`](crate::BlockCipherEnc::destroy_block_key),
 //! [`Sign::destroy_signing_key`](crate::Sign::destroy_signing_key), or
 //! [`Hash::discard_state`](crate::Hash::discard_state).
 

@@ -1,13 +1,15 @@
 use crate::OpenSsl;
 use aes::cipher::{BlockEncrypt, KeyInit};
+use aes_gcm::aead::AeadInPlace;
 use ed25519_dalek::Signer as _;
 use krabi_crypto_hal::alg::{
-    Aes128, ByteArray, EcdsaP256, EcdsaP384, Ed25519, HashAlg, RsaPss2048Sha256, RsaPss3072Sha256,
-    RsaPss4096Sha256, Sha3_256, Sha3_384, Sha3_512, Sha256, Sha384, Sha512, SigAlg,
+    AeadAlg, Aes128, Aes128Gcm, ByteArray, ChaCha20Poly1305, EcdsaP256, EcdsaP384, Ed25519,
+    HashAlg, RsaPss2048Sha256, RsaPss3072Sha256, RsaPss4096Sha256, Sha3_256, Sha3_384, Sha3_512,
+    Sha256, Sha384, Sha512, SigAlg,
 };
 use krabi_crypto_hal::{
-    BlockCipherEnc, BlockImportKey, Error, ErrorKind, Hash, HashSnapshot, Hkdf, Sign, SignParams,
-    SigningKey, Verify,
+    Aead, AeadError, AeadImportKey, BlockCipherEnc, BlockImportKey, Error, ErrorKind, Hash,
+    HashSnapshot, Hkdf, Sign, SignParams, SigningKey, Verify,
 };
 use openssl::pkey::{PKey, Private};
 use p256::ecdsa::signature::hazmat::PrehashVerifier;
@@ -128,6 +130,207 @@ fn hkdf_sha384_matches_software_and_refuses_long_output() {
         kind(Hkdf::<Sha256>::expand(&mut m, &prk, b"", &mut too_long)),
         ErrorKind::Length
     );
+}
+
+// NIST SP 800-38D / GCM Test Case 4.
+#[test]
+fn aes128_gcm_vector_and_software() {
+    let mut m = OpenSsl::new();
+    let k: [u8; 16] = unhex("feffe9928665731c6d6a8f9467308308")
+        .try_into()
+        .unwrap();
+    let iv: [u8; 12] = unhex("cafebabefacedbaddecaf888").try_into().unwrap();
+    let aad = unhex("feedfacedeadbeeffeedfacedeadbeefabaddad2");
+    let plain = unhex(
+        "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a72\
+         1c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39",
+    );
+    let expected_ct = unhex(
+        "42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e\
+         21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e091",
+    );
+    let expected_tag = unhex("5bc94fbc3221a5db94fae95ae7121a47");
+
+    let key = m.import_key(&k).unwrap();
+    let mut buf = plain.clone();
+    let mut tag = [0xaa; 16];
+    Aead::<Aes128Gcm>::seal(&mut m, &key, &iv, &aad, &mut buf, &mut tag).unwrap();
+    assert_eq!(buf, expected_ct);
+    assert_eq!(tag[..], expected_tag[..]);
+    m.open(&key, &iv, &aad, &mut buf, &tag).unwrap();
+    assert_eq!(buf, plain);
+    m.destroy_key(key).unwrap();
+
+    let raw = [0x42u8; 16];
+    let key = m.import_key(&raw).unwrap();
+    let soft = aes_gcm::Aes128Gcm::new(&raw.into());
+    let nonce = [9u8; 12];
+    for (aad_len, len) in [(0, 0), (13, 0), (0, 1), (16, 16), (13, 100), (5, 1000)] {
+        let aad = pattern(aad_len);
+        let plain = pattern(len);
+        let mut buf = plain.clone();
+        let mut tag = [0xaa; 16];
+        Aead::<Aes128Gcm>::seal(&mut m, &key, &nonce, &aad, &mut buf, &mut tag).unwrap();
+        let mut expected = plain.clone();
+        let expected_tag = soft
+            .encrypt_in_place_detached(&nonce.into(), &aad, &mut expected)
+            .unwrap();
+        assert_eq!(buf, expected);
+        assert_eq!(tag[..], expected_tag[..]);
+        m.open(&key, &nonce, &aad, &mut buf, &tag).unwrap();
+        assert_eq!(buf, plain);
+    }
+    m.destroy_key(key).unwrap();
+}
+
+// RFC 8439 section 2.8.2.
+#[test]
+fn chacha20_poly1305_vector_and_software() {
+    let mut m = OpenSsl::new();
+    let k: [u8; 32] = unhex("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f")
+        .try_into()
+        .unwrap();
+    let iv: [u8; 12] = unhex("070000004041424344454647").try_into().unwrap();
+    let aad = unhex("50515253c0c1c2c3c4c5c6c7");
+    let plain = b"Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.";
+    let expected_ct = unhex(
+        "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d6\
+         3dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b36\
+         92ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc\
+         3ff4def08e4b7a9de576d26586cec64b6116",
+    );
+    let expected_tag = unhex("1ae10b594f09e26a7e902ecbd0600691");
+
+    let key = m.import_key(&k).unwrap();
+    let mut buf = plain.to_vec();
+    let mut tag = [0xaa; 16];
+    Aead::<ChaCha20Poly1305>::seal(&mut m, &key, &iv, &aad, &mut buf, &mut tag).unwrap();
+    assert_eq!(buf, expected_ct);
+    assert_eq!(tag[..], expected_tag[..]);
+    m.open(&key, &iv, &aad, &mut buf, &tag).unwrap();
+    assert_eq!(buf, plain);
+    m.destroy_key(key).unwrap();
+
+    let raw = [0x17u8; 32];
+    let key = m.import_key(&raw).unwrap();
+    let soft = chacha20poly1305::ChaCha20Poly1305::new(&raw.into());
+    let nonce = [3u8; 12];
+    for (aad_len, len) in [(0, 0), (13, 0), (0, 1), (16, 64), (21, 300), (5, 1000)] {
+        let aad = pattern(aad_len);
+        let plain = pattern(len);
+        let mut buf = plain.clone();
+        let mut tag = [0xaa; 16];
+        Aead::<ChaCha20Poly1305>::seal(&mut m, &key, &nonce, &aad, &mut buf, &mut tag).unwrap();
+        let mut expected = plain.clone();
+        let expected_tag = soft
+            .encrypt_in_place_detached(&nonce.into(), &aad, &mut expected)
+            .unwrap();
+        assert_eq!(buf, expected);
+        assert_eq!(tag[..], expected_tag[..]);
+        m.open(&key, &nonce, &aad, &mut buf, &tag).unwrap();
+        assert_eq!(buf, plain);
+    }
+    m.destroy_key(key).unwrap();
+}
+
+fn check_open_rejects_and_wipes<A>(key_bytes: A::KeyBytes, other_key_bytes: A::KeyBytes)
+where
+    A: AeadAlg<Nonce = [u8; 12], Tag = [u8; 16]>,
+    OpenSsl: AeadImportKey<A>,
+{
+    let mut m = OpenSsl::new();
+    let key = m.import_key(&key_bytes).unwrap();
+    let other_key = m.import_key(&other_key_bytes).unwrap();
+    let mut buf = pattern(40);
+    let mut tag = [0u8; 16];
+    m.seal(&key, &[1; 12], b"aad", &mut buf, &mut tag).unwrap();
+    let sealed = buf.clone();
+
+    for flip in [0, 15] {
+        let mut bad = tag;
+        bad[flip] ^= 1;
+        buf.copy_from_slice(&sealed);
+        assert_eq!(
+            m.open(&key, &[1; 12], b"aad", &mut buf, &bad),
+            Err(AeadError)
+        );
+        assert!(buf.iter().all(|&b| b == 0));
+    }
+
+    buf.copy_from_slice(&sealed);
+    assert_eq!(
+        m.open(&key, &[1; 12], b"other", &mut buf, &tag),
+        Err(AeadError)
+    );
+    assert!(buf.iter().all(|&b| b == 0));
+
+    buf.copy_from_slice(&sealed);
+    assert_eq!(
+        m.open(&key, &[2; 12], b"aad", &mut buf, &tag),
+        Err(AeadError)
+    );
+    assert!(buf.iter().all(|&b| b == 0));
+
+    buf.copy_from_slice(&sealed);
+    buf[17] ^= 1;
+    assert_eq!(
+        m.open(&key, &[1; 12], b"aad", &mut buf, &tag),
+        Err(AeadError)
+    );
+    assert!(buf.iter().all(|&b| b == 0));
+
+    buf.copy_from_slice(&sealed);
+    assert_eq!(
+        m.open(&other_key, &[1; 12], b"aad", &mut buf, &tag),
+        Err(AeadError)
+    );
+    assert!(buf.iter().all(|&b| b == 0));
+
+    // Skipping cipher_update_inplace on an empty buffer must still verify the tag.
+    let mut empty_tag = [0u8; 16];
+    m.seal(&key, &[1; 12], b"aad", &mut [], &mut empty_tag)
+        .unwrap();
+    assert_eq!(
+        m.open(&key, &[1; 12], b"", &mut [], &empty_tag),
+        Err(AeadError)
+    );
+    empty_tag[0] ^= 1;
+    assert_eq!(
+        m.open(&key, &[1; 12], b"aad", &mut [], &empty_tag),
+        Err(AeadError)
+    );
+
+    // Skipping both AAD and payload updates must still verify the tag.
+    let mut bare_tag = [0u8; 16];
+    m.seal(&key, &[1; 12], b"", &mut [], &mut bare_tag).unwrap();
+    assert_eq!(
+        m.open(&key, &[1; 12], b"aad", &mut [], &bare_tag),
+        Err(AeadError)
+    );
+    assert_eq!(
+        m.open(&key, &[2; 12], b"", &mut [], &bare_tag),
+        Err(AeadError)
+    );
+    assert_eq!(
+        m.open(&other_key, &[1; 12], b"", &mut [], &bare_tag),
+        Err(AeadError)
+    );
+    bare_tag[15] ^= 1;
+    assert_eq!(
+        m.open(&key, &[1; 12], b"", &mut [], &bare_tag),
+        Err(AeadError)
+    );
+
+    assert!(openssl::error::ErrorStack::get().errors().is_empty());
+
+    m.destroy_key(other_key).unwrap();
+    m.destroy_key(key).unwrap();
+}
+
+#[test]
+fn aead_open_rejects_and_wipes() {
+    check_open_rejects_and_wipes::<Aes128Gcm>([5; 16], [6; 16]);
+    check_open_rejects_and_wipes::<ChaCha20Poly1305>([5; 32], [6; 32]);
 }
 
 // FIPS 197 appendix C.1.

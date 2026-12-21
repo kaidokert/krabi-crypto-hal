@@ -1,11 +1,11 @@
 //! Algorithm markers.
 //!
 //! Each capability trait is parameterized by an algorithm marker so one
-//! machine can implement several algorithms (for example, SHA-256 and
-//! SHA-512), and buffers for raw keys, public keys, blocks, digests,
-//! signatures, and entropy are `[u8; N]` arrays. The provided markers are
-//! uninhabited enums, and [`BlockAlg`], [`HashAlg`], and [`SigAlg`] are open
-//! traits so other crates can define additional algorithms.
+//! machine can implement several algorithms (for example, AES-128-GCM and
+//! AES-128-CCM), and fixed-size algorithm inputs and outputs are `[u8; N]`
+//! arrays. The provided markers are uninhabited enums, and [`AeadAlg`],
+//! [`BlockAlg`], [`HashAlg`], and [`SigAlg`] are open traits so other crates
+//! can define additional algorithms.
 
 mod sealed {
     pub trait Sealed {}
@@ -13,7 +13,7 @@ mod sealed {
 }
 
 /// A fixed-size octet array used for fixed-length algorithm inputs and
-/// outputs (keys, blocks, digests, signatures, prehashes, and entropy).
+/// outputs.
 ///
 /// Implemented only for `[u8; N]`; sealed so `LEN` always equals the slice
 /// length and trait methods can be added without breaking external
@@ -31,6 +31,16 @@ impl<const N: usize> ByteArray for [u8; N] {
     fn zeroed() -> Self {
         [0; N]
     }
+}
+
+/// An AEAD algorithm with fixed key, nonce, and tag sizes.
+pub trait AeadAlg {
+    /// Raw key octet array.
+    type KeyBytes: ByteArray;
+    /// Nonce octet array.
+    type Nonce: ByteArray;
+    /// Detached authentication tag octet array.
+    type Tag: ByteArray;
 }
 
 /// A block cipher.
@@ -70,6 +80,50 @@ macro_rules! marker {
         $(#[$doc])*
         pub enum $name {}
     };
+}
+
+marker!(
+    /// AES-128-GCM (NIST SP 800-38D): 16-octet key, 12-octet nonce, 16-octet
+    /// tag.
+    Aes128Gcm
+);
+impl AeadAlg for Aes128Gcm {
+    type KeyBytes = [u8; 16];
+    type Nonce = [u8; 12];
+    type Tag = [u8; 16];
+}
+
+marker!(
+    /// AES-128-CCM (RFC 3610; COSE algorithm 10, `AES-CCM-16-64-128`):
+    /// 16-octet key, 13-octet nonce (`L = 2`), 8-octet tag.
+    Aes128Ccm8
+);
+impl AeadAlg for Aes128Ccm8 {
+    type KeyBytes = [u8; 16];
+    type Nonce = [u8; 13];
+    type Tag = [u8; 8];
+}
+
+marker!(
+    /// IEEE 802.15.4 AES-128-CCM\* at MIC-32: 16-octet key, 13-octet nonce
+    /// (`L = 2`), 4-octet tag.
+    Aes128Ccm4
+);
+impl AeadAlg for Aes128Ccm4 {
+    type KeyBytes = [u8; 16];
+    type Nonce = [u8; 13];
+    type Tag = [u8; 4];
+}
+
+marker!(
+    /// ChaCha20-Poly1305 (RFC 8439): 32-octet key, 12-octet nonce, 16-octet
+    /// tag.
+    ChaCha20Poly1305
+);
+impl AeadAlg for ChaCha20Poly1305 {
+    type KeyBytes = [u8; 32];
+    type Nonce = [u8; 12];
+    type Tag = [u8; 16];
 }
 
 marker!(
