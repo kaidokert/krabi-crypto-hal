@@ -2,15 +2,18 @@
 //! implementations.
 
 use krabi_crypto_hal::alg::{
-    Aes128, BlockAlg, ByteArray, HashAlg, Sha3_256, Sha3_384, Sha3_512, Sha256, Sha384, Sha512,
+    Aes128, BlockAlg, ByteArray, EcdsaP256, EcdsaP384, Ed25519, HashAlg, RsaPss2048Sha256,
+    RsaPss3072Sha256, RsaPss4096Sha256, Sha3_256, Sha3_384, Sha3_512, Sha256, Sha384, Sha512,
+    SigAlg,
 };
 use krabi_crypto_hal::{
     BlockCipherEnc, BlockImportKey, BlockParams, Error as _, ErrorKind, ErrorType, Hash,
-    HashParams, HashSnapshot, Hkdf, Key, State,
+    HashParams, HashSnapshot, Hkdf, Key, Sign, SignParams, SigningKey, State, Verify,
 };
 
 #[derive(Default)]
 struct Mock {
+    slots_in_use: u8,
     open_hashes: u8,
     fail_update: bool,
 }
@@ -102,7 +105,8 @@ impl Hkdf<Sha256> for Mock {
     }
 }
 
-// Exercises both owned machines and `&mut` references via the blanket impl.
+// Take `E` by value so callers can pass either an owned machine or `&mut M`
+// through the blanket impl.
 fn by_value_hash<E: Hash<Sha256>>(mut engine: E, data: &[u8]) -> Result<[u8; 32], E::Error> {
     let mut out = [0u8; 32];
     engine.digest(data, &mut out)?;
@@ -211,6 +215,28 @@ fn algorithm_sizes() {
     assert_eq!(hash_sizes::<Sha3_256>(), (32, 136));
     assert_eq!(hash_sizes::<Sha3_384>(), (48, 104));
     assert_eq!(hash_sizes::<Sha3_512>(), (64, 72));
+
+    fn fixed_sig_sizes<S: SigAlg<Input: ByteArray>>() -> (usize, usize, usize, usize) {
+        (
+            S::Input::LEN,
+            S::PublicKey::LEN,
+            S::Signature::LEN,
+            S::Entropy::LEN,
+        )
+    }
+    assert_eq!(fixed_sig_sizes::<EcdsaP256>(), (32, 64, 64, 32));
+    assert_eq!(fixed_sig_sizes::<EcdsaP384>(), (48, 96, 96, 48));
+    assert_eq!(fixed_sig_sizes::<RsaPss2048Sha256>(), (32, 264, 256, 32));
+    assert_eq!(fixed_sig_sizes::<RsaPss3072Sha256>(), (32, 392, 384, 32));
+    assert_eq!(fixed_sig_sizes::<RsaPss4096Sha256>(), (32, 520, 512, 32));
+    assert_eq!(
+        (
+            <Ed25519 as SigAlg>::PublicKey::LEN,
+            <Ed25519 as SigAlg>::Signature::LEN,
+            <Ed25519 as SigAlg>::Entropy::LEN,
+        ),
+        (32, 64, 32)
+    );
 }
 
 #[test]
@@ -269,13 +295,39 @@ impl BlockCipherEnc<Aes128> for Engine {
     }
 }
 
-// Verifies generic callers can erase driver errors to `ErrorKind`.
+// Generic over `E` so the test checks type-erasure of driver errors to `ErrorKind`.
 fn encrypt_one<E: BlockCipherEnc<Aes128>>(
     machine: &mut E,
     key: &Key<Aes128, E::Key>,
 ) -> Result<(), ErrorKind> {
     let mut block = [0u8; 16];
     machine.encrypt_block(key, &mut block).map_err(|e| e.kind())
+}
+
+impl SignParams<Ed25519> for Engine {
+    type SigningKey = ();
+}
+
+impl Sign<Ed25519> for Engine {
+    fn public_key(
+        &mut self,
+        _: &SigningKey<Ed25519, ()>,
+        out: &mut [u8; 32],
+    ) -> Result<(), EngineFault> {
+        out.fill(0);
+        Ok(())
+    }
+
+    fn sign(
+        &mut self,
+        _: &SigningKey<Ed25519, ()>,
+        _: &[u8],
+        _: &[u8; 32],
+        sig: &mut [u8; 64],
+    ) -> Result<(), EngineFault> {
+        sig.fill(0);
+        Ok(())
+    }
 }
 
 #[test]
@@ -286,6 +338,7 @@ fn a_driver_error_keeps_its_detail_and_reports_a_kind() {
     };
     let key = Key::new(());
     assert_eq!(engine.encrypt_blocks(&key, &mut []), Ok(()));
+    assert_eq!(engine.destroy_signing_key(SigningKey::new(())), Ok(()));
     assert_eq!(encrypt_one(&mut engine, &key), Err(ErrorKind::Backend));
     assert_eq!(
         engine.encrypt_block(&key, &mut [0; 16]),
@@ -302,4 +355,267 @@ fn a_driver_error_keeps_its_detail_and_reports_a_kind() {
     );
     assert_eq!(ErrorKind::Busy.kind(), ErrorKind::Busy);
     assert!(!format!("{}", ErrorKind::Backend).is_empty());
+}
+
+impl SignParams<EcdsaP256> for Mock {
+    type SigningKey = u8;
+}
+
+impl Sign<EcdsaP256> for Mock {
+    fn public_key(
+        &mut self,
+        key: &SigningKey<EcdsaP256, u8>,
+        out: &mut [u8; 64],
+    ) -> Result<(), ErrorKind> {
+        out.fill(*key.as_inner());
+        Ok(())
+    }
+
+    fn sign(
+        &mut self,
+        key: &SigningKey<EcdsaP256, u8>,
+        hash: &[u8; 32],
+        entropy: &[u8; 32],
+        sig: &mut [u8; 64],
+    ) -> Result<(), ErrorKind> {
+        sig[..32].copy_from_slice(hash);
+        sig[32..].fill(*key.as_inner() ^ entropy[0]);
+        Ok(())
+    }
+
+    fn destroy_signing_key(&mut self, _key: SigningKey<EcdsaP256, u8>) -> Result<(), ErrorKind> {
+        self.slots_in_use -= 1;
+        Ok(())
+    }
+}
+
+impl Verify<EcdsaP256> for Mock {
+    fn verify(
+        &mut self,
+        hash: &[u8; 32],
+        _public: &[u8; 64],
+        sig: &[u8; 64],
+    ) -> Result<bool, ErrorKind> {
+        if self.fail_update {
+            return Err(ErrorKind::Backend);
+        }
+        Ok(sig[..32] == hash[..])
+    }
+}
+
+impl SignParams<Ed25519> for Mock {
+    type SigningKey = u8;
+}
+
+impl Sign<Ed25519> for Mock {
+    fn public_key(
+        &mut self,
+        key: &SigningKey<Ed25519, u8>,
+        out: &mut [u8; 32],
+    ) -> Result<(), ErrorKind> {
+        out.fill(*key.as_inner());
+        Ok(())
+    }
+
+    fn sign(
+        &mut self,
+        key: &SigningKey<Ed25519, u8>,
+        message: &[u8],
+        _entropy: &[u8; 32],
+        sig: &mut [u8; 64],
+    ) -> Result<(), ErrorKind> {
+        sig.fill(*key.as_inner() ^ message.len() as u8);
+        Ok(())
+    }
+
+    fn destroy_signing_key(&mut self, _key: SigningKey<Ed25519, u8>) -> Result<(), ErrorKind> {
+        self.slots_in_use -= 1;
+        Ok(())
+    }
+}
+
+impl Verify<Ed25519> for Mock {
+    fn verify(
+        &mut self,
+        message: &[u8],
+        public: &[u8; 32],
+        sig: &[u8; 64],
+    ) -> Result<bool, ErrorKind> {
+        Ok(*sig == [public[0] ^ message.len() as u8; 64])
+    }
+}
+
+struct RsaSlot {
+    slot: u8,
+    faulty: bool,
+}
+
+macro_rules! mock_rsa {
+    ($alg:ty) => {
+        impl SignParams<$alg> for Mock {
+            type SigningKey = RsaSlot;
+        }
+        impl Sign<$alg> for Mock {
+            fn public_key(
+                &mut self,
+                key: &SigningKey<$alg, RsaSlot>,
+                out: &mut <$alg as SigAlg>::PublicKey,
+            ) -> Result<(), ErrorKind> {
+                let n_len = out.len() - 8;
+                let (n, e) = out.split_at_mut(n_len);
+                n.fill(0x80 | key.as_inner().slot);
+                e.copy_from_slice(&65537u64.to_be_bytes());
+                Ok(())
+            }
+            fn sign(
+                &mut self,
+                key: &SigningKey<$alg, RsaSlot>,
+                input: &[u8; 32],
+                entropy: &[u8; 32],
+                signature: &mut <$alg as SigAlg>::Signature,
+            ) -> Result<(), ErrorKind> {
+                signature.fill(key.as_inner().slot ^ input[0] ^ entropy[0]);
+                if key.as_inner().faulty {
+                    signature.fill(0);
+                    return Err(ErrorKind::Backend);
+                }
+                Ok(())
+            }
+            fn destroy_signing_key(
+                &mut self,
+                _key: SigningKey<$alg, RsaSlot>,
+            ) -> Result<(), ErrorKind> {
+                self.slots_in_use -= 1;
+                Ok(())
+            }
+        }
+    };
+}
+mock_rsa!(RsaPss2048Sha256);
+mock_rsa!(RsaPss3072Sha256);
+
+fn sign_with<S: SigAlg, M: Sign<S>>(
+    mut machine: M,
+    key: SigningKey<S, M::SigningKey>,
+    input: &S::Input,
+    entropy: &S::Entropy,
+) -> Result<(S::PublicKey, S::Signature), M::Error> {
+    let (mut public, mut sig) = (S::PublicKey::zeroed(), S::Signature::zeroed());
+    machine.public_key(&key, &mut public)?;
+    machine.sign(&key, input, entropy, &mut sig)?;
+    machine.destroy_signing_key(key)?;
+    Ok((public, sig))
+}
+
+fn verify_with<S: SigAlg, M: Verify<S>>(
+    mut machine: M,
+    input: &S::Input,
+    public: &S::PublicKey,
+    sig: &S::Signature,
+) -> Result<bool, M::Error> {
+    machine.verify(input, public, sig)
+}
+
+#[test]
+fn sign_verify_and_key_release() {
+    let mut m = Mock {
+        slots_in_use: 1,
+        ..Mock::default()
+    };
+    let key: SigningKey<EcdsaP256, u8> = SigningKey::new(9);
+    let mut public = [0u8; 64];
+    m.public_key(&key, &mut public).unwrap();
+    assert_eq!(public, [9; 64]);
+    let mut sig = [0u8; 64];
+    m.sign(&key, &[3; 32], &[1; 32], &mut sig).unwrap();
+    assert_eq!(sig[..32], [3; 32]);
+    assert_eq!(sig[32..], [9 ^ 1; 32]);
+    assert_eq!(
+        Verify::<EcdsaP256>::verify(&mut m, &[3; 32], &public, &sig),
+        Ok(true)
+    );
+    assert_eq!(
+        Verify::<EcdsaP256>::verify(&mut m, &[4; 32], &public, &sig),
+        Ok(false)
+    );
+    m.fail_update = true;
+    assert_eq!(
+        Verify::<EcdsaP256>::verify(&mut m, &[3; 32], &public, &sig),
+        Err(ErrorKind::Backend)
+    );
+    m.destroy_signing_key(key).unwrap();
+    assert_eq!(m.slots_in_use, 0);
+}
+
+#[test]
+fn generic_consumer_handles_prehash_and_whole_message_schemes() {
+    let mut m = Mock {
+        slots_in_use: 3,
+        ..Mock::default()
+    };
+    for message in [&b"any length"[..], b""] {
+        let (public, sig) =
+            sign_with::<Ed25519, _>(&mut m, SigningKey::new(9), message, &[0; 32]).unwrap();
+        assert_eq!(public, [9; 32]);
+        assert_eq!(sig, [9 ^ message.len() as u8; 64]);
+        assert_eq!(
+            verify_with::<Ed25519, _>(&mut m, message, &public, &sig),
+            Ok(true)
+        );
+        assert_eq!(
+            verify_with::<Ed25519, _>(&mut m, b"other", &public, &sig),
+            Ok(false)
+        );
+    }
+    let (public, sig) =
+        sign_with::<EcdsaP256, _>(&mut m, SigningKey::new(9), &[3; 32], &[1; 32]).unwrap();
+    assert_eq!(public, [9; 64]);
+    assert_eq!(
+        verify_with::<EcdsaP256, _>(&mut m, &[3; 32], &public, &sig),
+        Ok(true)
+    );
+    assert_eq!(m.slots_in_use, 0);
+}
+
+#[test]
+fn rsa_signs_by_key_width_and_zeros_signature_on_fault() {
+    let mut m = Mock {
+        slots_in_use: 3,
+        ..Mock::default()
+    };
+    let rsa2048: SigningKey<RsaPss2048Sha256, RsaSlot> = SigningKey::new(RsaSlot {
+        slot: 2,
+        faulty: false,
+    });
+    let rsa3072: SigningKey<RsaPss3072Sha256, RsaSlot> = SigningKey::new(RsaSlot {
+        slot: 3,
+        faulty: false,
+    });
+    let ecdsa: SigningKey<EcdsaP256, u8> = SigningKey::new(9);
+
+    let mut ecdsa_sig = [0u8; 64];
+    m.sign(&ecdsa, &[3; 32], &[1; 32], &mut ecdsa_sig).unwrap();
+    m.destroy_signing_key(ecdsa).unwrap();
+
+    let (pub2048, sig2048) = sign_with(&mut m, rsa2048, &[5; 32], &[1; 32]).unwrap();
+    assert_eq!(pub2048[..256], [0x82; 256]);
+    assert_eq!(pub2048[256..], 65537u64.to_be_bytes());
+    assert_eq!(sig2048, [2 ^ 5 ^ 1; 256]);
+
+    let (pub3072, sig3072) = sign_with(&mut m, rsa3072, &[5; 32], &[1; 32]).unwrap();
+    assert_eq!(pub3072[..384], [0x83; 384]);
+    assert_eq!(pub3072[384..], 65537u64.to_be_bytes());
+    assert_eq!(sig3072, [3 ^ 5 ^ 1; 384]);
+    assert_eq!(m.slots_in_use, 0);
+
+    let faulty: SigningKey<RsaPss2048Sha256, RsaSlot> = SigningKey::new(RsaSlot {
+        slot: 2,
+        faulty: true,
+    });
+    let mut sig = [0xffu8; 256];
+    assert_eq!(
+        m.sign(&faulty, &[5; 32], &[1; 32], &mut sig),
+        Err(ErrorKind::Backend)
+    );
+    assert_eq!(sig, [0; 256]);
 }
