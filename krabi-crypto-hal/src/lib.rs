@@ -59,7 +59,7 @@ pub mod sign;
 
 pub use aead::{Aead, AeadImportKey, AeadParams};
 pub use block::{BlockCipherEnc, BlockImportKey, BlockParams};
-pub use error::{AeadError, Error, ErrorKind, ErrorType};
+pub use error::{AeadError, Error, ErrorKind, ErrorType, VerifyError};
 pub use hash::{Hash, HashParams, HashSnapshot, Hkdf};
 pub use kx::{KeyExchange, KxParams};
 pub use material::{Key, Secret, SigningKey, State};

@@ -10,6 +10,7 @@ use krabi_crypto_hal::alg::{
 use krabi_crypto_hal::{
     Aead, AeadError, AeadImportKey, BlockCipherEnc, BlockImportKey, Error, ErrorKind, Hash,
     HashSnapshot, Hkdf, KeyExchange, ModExp, Secret, Sign, SignParams, SigningKey, Verify,
+    VerifyError,
 };
 use openssl::pkey::{PKey, Private};
 use p256::ecdsa::signature::hazmat::PrehashVerifier;
@@ -711,33 +712,57 @@ fn ecdsa_p256_sign_and_verify() {
     assert_eq!(public[..], vk.to_encoded_point(false).as_bytes()[1..]);
     vk.verify_prehash(&digest, &p256::ecdsa::Signature::from_slice(&sig).unwrap())
         .unwrap();
-    assert!(Verify::<EcdsaP256>::verify(&mut m, &digest, &public, &sig).unwrap());
+    Verify::<EcdsaP256>::verify(&mut m, &digest, &public, &sig).unwrap();
 
     let mut bad = sig;
     bad[10] ^= 1;
-    assert!(!Verify::<EcdsaP256>::verify(&mut m, &digest, &public, &bad).unwrap());
+    assert!(matches!(
+        Verify::<EcdsaP256>::verify(&mut m, &digest, &public, &bad),
+        Err(VerifyError::Invalid)
+    ));
     let mut zero_r = sig;
     zero_r[..32].fill(0);
-    assert!(!Verify::<EcdsaP256>::verify(&mut m, &digest, &public, &zero_r).unwrap());
+    assert!(matches!(
+        Verify::<EcdsaP256>::verify(&mut m, &digest, &public, &zero_r),
+        Err(VerifyError::Invalid)
+    ));
     let mut zero_s = sig;
     zero_s[32..].fill(0);
-    assert!(!Verify::<EcdsaP256>::verify(&mut m, &digest, &public, &zero_s).unwrap());
+    assert!(matches!(
+        Verify::<EcdsaP256>::verify(&mut m, &digest, &public, &zero_s),
+        Err(VerifyError::Invalid)
+    ));
     let order = unhex("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551");
     let mut r_at_n = sig;
     r_at_n[..32].copy_from_slice(&order);
-    assert!(!Verify::<EcdsaP256>::verify(&mut m, &digest, &public, &r_at_n).unwrap());
+    assert!(matches!(
+        Verify::<EcdsaP256>::verify(&mut m, &digest, &public, &r_at_n),
+        Err(VerifyError::Invalid)
+    ));
     let mut s_at_n = sig;
     s_at_n[32..].copy_from_slice(&order);
-    assert!(!Verify::<EcdsaP256>::verify(&mut m, &digest, &public, &s_at_n).unwrap());
+    assert!(matches!(
+        Verify::<EcdsaP256>::verify(&mut m, &digest, &public, &s_at_n),
+        Err(VerifyError::Invalid)
+    ));
 
     let mut off_curve = public;
     off_curve[0] ^= 1;
-    assert!(!Verify::<EcdsaP256>::verify(&mut m, &digest, &off_curve, &sig).unwrap());
-    assert!(!Verify::<EcdsaP256>::verify(&mut m, &digest, &[0; 64], &sig).unwrap());
+    assert!(matches!(
+        Verify::<EcdsaP256>::verify(&mut m, &digest, &off_curve, &sig),
+        Err(VerifyError::Invalid)
+    ));
+    assert!(matches!(
+        Verify::<EcdsaP256>::verify(&mut m, &digest, &[0; 64], &sig),
+        Err(VerifyError::Invalid)
+    ));
     let prime = unhex("ffffffff00000001000000000000000000000000ffffffffffffffffffffffff");
     let mut unreduced_x = public;
     unreduced_x[..32].copy_from_slice(&prime);
-    assert!(!Verify::<EcdsaP256>::verify(&mut m, &digest, &unreduced_x, &sig).unwrap());
+    assert!(matches!(
+        Verify::<EcdsaP256>::verify(&mut m, &digest, &unreduced_x, &sig),
+        Err(VerifyError::Invalid)
+    ));
 
     // `u1*G + u2*Q = O` when Q = G, z = 1, r = n - 1, s = 1.
     let mut g_scalar = [0u8; 32];
@@ -749,13 +774,16 @@ fn ecdsa_p256_sign_and_verify() {
     inf_sig[..32].copy_from_slice(&order);
     inf_sig[31] -= 1;
     inf_sig[63] = 1;
-    assert!(!Verify::<EcdsaP256>::verify(&mut m, &g_scalar, &g_pub, &inf_sig).unwrap());
+    assert!(matches!(
+        Verify::<EcdsaP256>::verify(&mut m, &g_scalar, &g_pub, &inf_sig),
+        Err(VerifyError::Invalid)
+    ));
 
     // Cross-verify a signature produced by the software `p256` crate.
     use p256::ecdsa::signature::hazmat::PrehashSigner as _;
     let soft_sig: p256::ecdsa::Signature = soft.sign_prehash(&digest).unwrap();
     let soft_sig_bytes: [u8; 64] = soft_sig.to_bytes().into();
-    assert!(Verify::<EcdsaP256>::verify(&mut m, &digest, &public, &soft_sig_bytes).unwrap());
+    Verify::<EcdsaP256>::verify(&mut m, &digest, &public, &soft_sig_bytes).unwrap();
 
     assert_eq!(
         kind(m.import_ecdsa_p256_key(&[0; 32])),
@@ -789,16 +817,25 @@ fn ecdsa_p384_sign_and_verify() {
     assert_eq!(public[..], vk.to_encoded_point(false).as_bytes()[1..]);
     vk.verify_prehash(&digest, &p384::ecdsa::Signature::from_slice(&sig).unwrap())
         .unwrap();
-    assert!(Verify::<EcdsaP384>::verify(&mut m, &digest, &public, &sig).unwrap());
+    Verify::<EcdsaP384>::verify(&mut m, &digest, &public, &sig).unwrap();
     let mut bad = sig;
     bad[60] ^= 1;
-    assert!(!Verify::<EcdsaP384>::verify(&mut m, &digest, &public, &bad).unwrap());
+    assert!(matches!(
+        Verify::<EcdsaP384>::verify(&mut m, &digest, &public, &bad),
+        Err(VerifyError::Invalid)
+    ));
     let mut zero_s = sig;
     zero_s[48..].fill(0);
-    assert!(!Verify::<EcdsaP384>::verify(&mut m, &digest, &public, &zero_s).unwrap());
+    assert!(matches!(
+        Verify::<EcdsaP384>::verify(&mut m, &digest, &public, &zero_s),
+        Err(VerifyError::Invalid)
+    ));
     let mut off_curve = public;
     off_curve[0] ^= 1;
-    assert!(!Verify::<EcdsaP384>::verify(&mut m, &digest, &off_curve, &sig).unwrap());
+    assert!(matches!(
+        Verify::<EcdsaP384>::verify(&mut m, &digest, &off_curve, &sig),
+        Err(VerifyError::Invalid)
+    ));
 
     // `u1*G + u2*Q = O` on P-384 when Q = G, z = 1, r = n - 1, s = 1.
     let order = unhex(
@@ -813,12 +850,15 @@ fn ecdsa_p384_sign_and_verify() {
     inf_sig[..48].copy_from_slice(&order);
     inf_sig[47] -= 1;
     inf_sig[95] = 1;
-    assert!(!Verify::<EcdsaP384>::verify(&mut m, &g_scalar, &g_pub, &inf_sig).unwrap());
+    assert!(matches!(
+        Verify::<EcdsaP384>::verify(&mut m, &g_scalar, &g_pub, &inf_sig),
+        Err(VerifyError::Invalid)
+    ));
 
     use p384::ecdsa::signature::hazmat::PrehashSigner as _;
     let soft_sig: p384::ecdsa::Signature = soft.sign_prehash(&digest).unwrap();
     let soft_sig_bytes: [u8; 96] = soft_sig.to_bytes()[..].try_into().unwrap();
-    assert!(Verify::<EcdsaP384>::verify(&mut m, &digest, &public, &soft_sig_bytes).unwrap());
+    Verify::<EcdsaP384>::verify(&mut m, &digest, &public, &soft_sig_bytes).unwrap();
 
     assert_eq!(
         kind(m.import_ecdsa_p384_key(&[0; 48])),
@@ -852,7 +892,7 @@ fn ed25519_rfc8032() {
              5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
         )[..]
     );
-    assert!(Verify::<Ed25519>::verify(&mut m, b"", &empty_pub, &empty_sig).unwrap());
+    Verify::<Ed25519>::verify(&mut m, b"", &empty_pub, &empty_sig).unwrap();
     m.destroy_signing_key(empty_key).unwrap();
 
     let seed: [u8; 32] = unhex("4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb")
@@ -874,12 +914,21 @@ fn ed25519_rfc8032() {
              085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00"
         )[..]
     );
-    assert!(Verify::<Ed25519>::verify(&mut m, &[0x72], &public, &sig).unwrap());
-    assert!(!Verify::<Ed25519>::verify(&mut m, &[0x73], &public, &sig).unwrap());
-    assert!(!Verify::<Ed25519>::verify(&mut m, &[0x72], &[0xff; 32], &sig).unwrap());
+    Verify::<Ed25519>::verify(&mut m, &[0x72], &public, &sig).unwrap();
+    assert!(matches!(
+        Verify::<Ed25519>::verify(&mut m, &[0x73], &public, &sig),
+        Err(VerifyError::Invalid)
+    ));
+    assert!(matches!(
+        Verify::<Ed25519>::verify(&mut m, &[0x72], &[0xff; 32], &sig),
+        Err(VerifyError::Invalid)
+    ));
     let mut bad_r = sig;
     bad_r[..32].fill(0xff);
-    assert!(!Verify::<Ed25519>::verify(&mut m, &[0x72], &public, &bad_r).unwrap());
+    assert!(matches!(
+        Verify::<Ed25519>::verify(&mut m, &[0x72], &public, &bad_r),
+        Err(VerifyError::Invalid)
+    ));
 
     let dalek = ed25519_dalek::SigningKey::from_bytes(&seed);
     assert_eq!(dalek.sign(b"\x72").to_bytes(), sig);
@@ -902,7 +951,10 @@ fn ed25519_rejects_s_not_below_the_order() {
         *s = sum as u8;
         carry = sum >> 8;
     }
-    assert!(!Verify::<Ed25519>::verify(&mut m, b"msg", &public, &sig).unwrap());
+    assert!(matches!(
+        Verify::<Ed25519>::verify(&mut m, b"msg", &public, &sig),
+        Err(VerifyError::Invalid)
+    ));
 }
 
 fn generate_rsa_key(bits: u32) -> rsa::RsaPrivateKey {

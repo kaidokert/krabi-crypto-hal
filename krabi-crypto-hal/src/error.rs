@@ -6,7 +6,8 @@
 //! error details and implement [`Error::kind`] to map to [`ErrorKind`] for
 //! generic callers (or use [`ErrorKind`] directly if no extra detail is
 //! needed). Authenticated decryption ([`Aead::open`](crate::Aead::open))
-//! instead returns the opaque [`AeadError`].
+//! returns the opaque [`AeadError`], and signature verification
+//! ([`Verify::verify`](crate::Verify::verify)) returns [`VerifyError`].
 
 /// Coarse failure category returned by an operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,7 +73,9 @@ impl Error for ErrorKind {
 /// The error type of a machine, shared by every capability it implements.
 pub trait ErrorType {
     /// Error type returned by this machine's trait methods, except
-    /// [`Aead::open`](crate::Aead::open) (which returns [`AeadError`]).
+    /// [`Aead::open`](crate::Aead::open) (which returns [`AeadError`]) and
+    /// [`Verify::verify`](crate::Verify::verify) (which returns
+    /// [`VerifyError<Self::Error>`](VerifyError)).
     type Error: Error;
 }
 
@@ -99,5 +102,41 @@ impl<E: Error> From<E> for AeadError {
     #[inline]
     fn from(_: E) -> Self {
         AeadError
+    }
+}
+
+/// Failure returned by [`Verify::verify`](crate::Verify::verify).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerifyError<E> {
+    /// The signature did not verify, or the public key or signature failed
+    /// scheme validation (encoding, key validation, or component range
+    /// checks).
+    Invalid,
+    /// The machine failed before producing a verification verdict.
+    Machine(E),
+}
+
+impl<E: core::fmt::Display> core::fmt::Display for VerifyError<E> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Invalid => f.write_str("invalid signature"),
+            Self::Machine(error) => core::fmt::Display::fmt(error, f),
+        }
+    }
+}
+
+impl<E: core::error::Error + 'static> core::error::Error for VerifyError<E> {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Invalid => None,
+            Self::Machine(error) => Some(error),
+        }
+    }
+}
+
+impl<E: Error> From<E> for VerifyError<E> {
+    #[inline]
+    fn from(error: E) -> Self {
+        Self::Machine(error)
     }
 }
