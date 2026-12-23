@@ -5,8 +5,8 @@
 //! wrapped blob, a digest context, or a slot index). The wrapper carries the
 //! algorithm marker so that:
 //!
-//! - material for one algorithm cannot be passed to another, even when a
-//!   machine uses the same inner type for both;
+//! - material for one algorithm cannot be passed directly to another, even
+//!   when a machine uses the same inner type for both;
 //! - methods taking [`Key`], [`Secret`], [`SigningKey`], or [`State`] can
 //!   infer the algorithm type parameter from the argument, which Rust cannot
 //!   do through an associated type alone.
@@ -19,8 +19,8 @@
 //! gcm_only(&key);
 //! ```
 //!
-//! [`Secret`] is move-only regardless of `Inner`, so an ephemeral secret
-//! cannot be consumed twice:
+//! [`Secret`] is move-only regardless of `Inner`, preventing accidental reuse
+//! of the same wrapper after consumption:
 //!
 //! ```compile_fail
 //! use krabi_crypto_hal::Secret;
