@@ -25,7 +25,8 @@ pub trait KxParams<G: DhAlg> {
 pub trait KeyExchange<G: DhAlg>: KxParams<G> + ErrorType {
     /// Generate an ephemeral key pair, writing the public key to `public`.
     ///
-    /// `entropy` is fresh caller-supplied randomness. A machine that
+    /// `entropy` must be secret, independent, single-use output from a
+    /// cryptographically secure RNG. A machine that
     /// interprets `entropy` directly as a scalar returns
     /// [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput) if the
     /// value falls outside the valid scalar range, and the caller retries with
@@ -45,8 +46,9 @@ pub trait KeyExchange<G: DhAlg>: KxParams<G> + ErrorType {
     /// [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput) if `peer`
     /// is not a valid group element or the result is the identity (all zeros
     /// for X25519). Implementations must release any hardware slot associated
-    /// with `secret` even when returning `Err`, and `shared` is unspecified on
-    /// `Err`.
+    /// with `secret` even when returning `Err` (if release cannot be
+    /// confirmed, see [`material`](crate::material#disposal)), and `shared`
+    /// is unspecified on `Err`.
     fn agree(
         &mut self,
         secret: Secret<G, Self::Secret>,

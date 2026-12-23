@@ -32,14 +32,19 @@ pub trait Hash<H: HashAlg>: HashParams<H> + ErrorType {
 
     /// Feed `data` into the running hash.
     ///
-    /// On `Err`, `state` remains valid to pass to [`Hash::discard_state`].
+    /// On `Err`, the running state is unspecified: do not pass `state` to
+    /// further hashing calls (`update`, `finalize`, or
+    /// [`HashSnapshot::snapshot`]); a live `state` remains valid to pass only
+    /// to [`Hash::discard_state`] to release any held hardware context.
     fn update(&mut self, state: &mut State<H, Self::State>, data: &[u8])
     -> Result<(), Self::Error>;
 
     /// Finish the hash and write the digest to `out`.
     ///
     /// Implementations must release any hardware context associated with
-    /// `state` even when returning `Err`, and `out` is unspecified on `Err`.
+    /// `state` even when returning `Err` (if release cannot be confirmed, see
+    /// [`material`](crate::material#disposal)), and `out` is unspecified on
+    /// `Err`.
     fn finalize(
         &mut self,
         state: State<H, Self::State>,
