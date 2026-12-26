@@ -5,7 +5,7 @@
 //! expose them as inherent methods where applicable.
 
 use crate::alg::SigAlg;
-use crate::error::ErrorType;
+use crate::error::{ErrorType, VerifyError};
 use crate::material::SigningKey;
 
 /// The signing-key type a machine uses for scheme `S`.
@@ -71,17 +71,19 @@ pub trait Sign<S: SigAlg>: SignParams<S> + ErrorType {
 pub trait Verify<S: SigAlg>: ErrorType {
     /// Verify `signature` over `input` under `public_key`.
     ///
-    /// `Ok(false)` indicates a rejected signature, or an invalid public key
-    /// or signature encoding; `Err` indicates a machine failure.
-    /// Implementations must perform all checks required by the scheme marker,
-    /// including signature component range checks and public-key validation,
-    /// even when the underlying accelerator omits them.
+    /// Returns `Ok(())` when the signature is valid, [`VerifyError::Invalid`]
+    /// when the signature is rejected or `public_key` or `signature` fails
+    /// scheme validation (including public-key validation and signature
+    /// component range checks), and [`VerifyError::Machine`] on a machine
+    /// failure. Implementations must perform all checks required by the scheme
+    /// marker even when the underlying accelerator omits them, and must not
+    /// report a machine failure as [`VerifyError::Invalid`].
     fn verify(
         &mut self,
         input: &S::Input,
         public_key: &S::PublicKey,
         signature: &S::Signature,
-    ) -> Result<bool, Self::Error>;
+    ) -> Result<(), VerifyError<Self::Error>>;
 }
 
 impl<S: SigAlg, T: SignParams<S> + ?Sized> SignParams<S> for &mut T {
@@ -118,7 +120,7 @@ impl<S: SigAlg, T: Verify<S> + ?Sized> Verify<S> for &mut T {
         input: &S::Input,
         public_key: &S::PublicKey,
         signature: &S::Signature,
-    ) -> Result<bool, T::Error> {
+    ) -> Result<(), VerifyError<T::Error>> {
         (**self).verify(input, public_key, signature)
     }
 }

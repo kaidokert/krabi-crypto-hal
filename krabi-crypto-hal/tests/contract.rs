@@ -10,7 +10,7 @@ use krabi_crypto_hal::alg::{
 use krabi_crypto_hal::{
     Aead, AeadError, AeadImportKey, AeadParams, BlockCipherEnc, BlockImportKey, BlockParams,
     Error as _, ErrorKind, ErrorType, Hash, HashParams, HashSnapshot, Hkdf, Key, KeyExchange,
-    KxParams, ModExp, Secret, Sign, SignParams, SigningKey, State, Verify,
+    KxParams, ModExp, Secret, Sign, SignParams, SigningKey, State, Verify, VerifyError,
 };
 
 #[derive(Default)]
@@ -793,11 +793,15 @@ impl Verify<EcdsaP256> for Mock {
         hash: &[u8; 32],
         _public: &[u8; 64],
         sig: &[u8; 64],
-    ) -> Result<bool, ErrorKind> {
+    ) -> Result<(), VerifyError<ErrorKind>> {
         if self.fail_update {
-            return Err(ErrorKind::Backend);
+            return Err(ErrorKind::Backend.into());
         }
-        Ok(sig[..32] == hash[..])
+        if sig[..32] == hash[..] {
+            Ok(())
+        } else {
+            Err(VerifyError::Invalid)
+        }
     }
 }
 
@@ -838,8 +842,12 @@ impl Verify<Ed25519> for Mock {
         message: &[u8],
         public: &[u8; 32],
         sig: &[u8; 64],
-    ) -> Result<bool, ErrorKind> {
-        Ok(*sig == [public[0] ^ message.len() as u8; 64])
+    ) -> Result<(), VerifyError<ErrorKind>> {
+        if *sig == [public[0] ^ message.len() as u8; 64] {
+            Ok(())
+        } else {
+            Err(VerifyError::Invalid)
+        }
     }
 }
 
@@ -910,7 +918,7 @@ fn verify_with<S: SigAlg, M: Verify<S>>(
     input: &S::Input,
     public: &S::PublicKey,
     sig: &S::Signature,
-) -> Result<bool, M::Error> {
+) -> Result<(), VerifyError<M::Error>> {
     machine.verify(input, public, sig)
 }
 
@@ -930,19 +938,44 @@ fn sign_verify_and_key_release() {
     assert_eq!(sig[32..], [9 ^ 1; 32]);
     assert_eq!(
         Verify::<EcdsaP256>::verify(&mut m, &[3; 32], &public, &sig),
-        Ok(true)
+        Ok(())
     );
     assert_eq!(
         Verify::<EcdsaP256>::verify(&mut m, &[4; 32], &public, &sig),
-        Ok(false)
+        Err(VerifyError::Invalid)
     );
     m.fail_update = true;
     assert_eq!(
         Verify::<EcdsaP256>::verify(&mut m, &[3; 32], &public, &sig),
-        Err(ErrorKind::Backend)
+        Err(VerifyError::Machine(ErrorKind::Backend))
+    );
+    assert_eq!(
+        verify_with::<EcdsaP256, _>(&mut m, &[3; 32], &public, &sig),
+        Err(VerifyError::Machine(ErrorKind::Backend))
     );
     m.destroy_signing_key(key).unwrap();
     assert_eq!(m.slots_in_use, 0);
+
+    fn assert_eq_bound<T: Eq>(_: &T) {}
+
+    let invalid: VerifyError<ErrorKind> = VerifyError::Invalid;
+    assert_eq_bound(&invalid);
+    let invalid_copy = invalid;
+    assert_eq!(invalid_copy, VerifyError::Invalid);
+    assert_eq!(format!("{invalid}"), "invalid signature");
+    assert!(core::error::Error::source(&invalid).is_none());
+
+    let machine_err: VerifyError<ErrorKind> = ErrorKind::Backend.into();
+    assert_eq!(machine_err, VerifyError::Machine(ErrorKind::Backend));
+    assert_eq!(format!("{machine_err}"), format!("{}", ErrorKind::Backend));
+    let source = core::error::Error::source(&machine_err).unwrap();
+    assert_eq!(
+        source.downcast_ref::<ErrorKind>(),
+        Some(&ErrorKind::Backend)
+    );
+
+    let driver_err: VerifyError<EngineFault> = EngineFault::Status(0x0d).into();
+    assert_eq!(driver_err, VerifyError::Machine(EngineFault::Status(0x0d)));
 }
 
 #[test]
@@ -958,11 +991,11 @@ fn generic_consumer_handles_prehash_and_whole_message_schemes() {
         assert_eq!(sig, [9 ^ message.len() as u8; 64]);
         assert_eq!(
             verify_with::<Ed25519, _>(&mut m, message, &public, &sig),
-            Ok(true)
+            Ok(())
         );
         assert_eq!(
             verify_with::<Ed25519, _>(&mut m, b"other", &public, &sig),
-            Ok(false)
+            Err(VerifyError::Invalid)
         );
     }
     let (public, sig) =
@@ -970,7 +1003,7 @@ fn generic_consumer_handles_prehash_and_whole_message_schemes() {
     assert_eq!(public, [9; 64]);
     assert_eq!(
         verify_with::<EcdsaP256, _>(&mut m, &[3; 32], &public, &sig),
-        Ok(true)
+        Ok(())
     );
     assert_eq!(m.slots_in_use, 0);
 }

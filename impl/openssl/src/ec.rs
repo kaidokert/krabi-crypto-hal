@@ -3,7 +3,7 @@
 use crate::{OpenSsl, OpenSslError, copy_exact};
 use krabi_crypto_hal::alg::{EcdsaP256, EcdsaP384, Ed25519, P256, P384, X25519};
 use krabi_crypto_hal::{
-    ErrorKind, KeyExchange, KxParams, Secret, Sign, SignParams, SigningKey, Verify,
+    ErrorKind, KeyExchange, KxParams, Secret, Sign, SignParams, SigningKey, Verify, VerifyError,
 };
 use openssl::bn::{BigNum, BigNumContext};
 use openssl::derive::Deriver;
@@ -121,7 +121,8 @@ impl Curve {
 
     // Check the curve equation first so invalid points return `Ok(None)`
     // instead of a backend `ErrorStack` from `EcPoint::from_bytes` (`Verify`
-    // maps `None` to `Ok(false)`, and `KeyExchange::agree` to `InvalidInput`).
+    // maps `None` to `VerifyError::Invalid`, and `KeyExchange::agree` to
+    // `InvalidInput`).
     fn public_key(&self, xy: &[u8]) -> Result<Option<EcKey<openssl::pkey::Public>>, OpenSslError> {
         let (x, y) = xy.split_at(self.len);
         if !self.on_curve(x, y)? {
@@ -336,8 +337,12 @@ macro_rules! nist {
                 input: &[u8; $len],
                 public_key: &[u8; $point],
                 signature: &[u8; $point],
-            ) -> Result<bool, OpenSslError> {
-                Curve::$curve()?.verify(input, public_key, signature)
+            ) -> Result<(), VerifyError<OpenSslError>> {
+                if Curve::$curve()?.verify(input, public_key, signature)? {
+                    Ok(())
+                } else {
+                    Err(VerifyError::Invalid)
+                }
             }
         }
     };
@@ -400,9 +405,16 @@ impl Verify<Ed25519> for OpenSsl {
         input: &[u8],
         public_key: &[u8; 32],
         signature: &[u8; 64],
-    ) -> Result<bool, OpenSslError> {
-        let key = PKey::public_key_from_raw_bytes(public_key, Id::ED25519)?;
-        let mut verifier = Verifier::new_without_digest(&key)?;
-        Ok(verifier.verify_oneshot(signature, input)?)
+    ) -> Result<(), VerifyError<OpenSslError>> {
+        let valid = (|| -> Result<bool, OpenSslError> {
+            let key = PKey::public_key_from_raw_bytes(public_key, Id::ED25519)?;
+            let mut verifier = Verifier::new_without_digest(&key)?;
+            Ok(verifier.verify_oneshot(signature, input)?)
+        })()?;
+        if valid {
+            Ok(())
+        } else {
+            Err(VerifyError::Invalid)
+        }
     }
 }
