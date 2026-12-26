@@ -1,7 +1,7 @@
 //! ECDSA P-256 signing on STM32 PKA with hedged RFC 6979 nonces from HASH.
 
 use krabi_crypto_hal::alg::EcdsaP256;
-use krabi_crypto_hal::{ErrorKind, ErrorType, Sign, SignParams, SigningKey, Verify};
+use krabi_crypto_hal::{ErrorKind, ErrorType, Sign, SignParams, SigningKey, Verify, VerifyError};
 use zeroize::Zeroizing;
 
 use crate::p256::scalar_in_range;
@@ -93,8 +93,10 @@ impl Sign<EcdsaP256> for Stm32Signer<'_> {
                     .ecdsa_p256_sign(&key.scalar, input, &candidate, &mut result)?
                 {
                     SignOutcome::Signed => {
-                        if !Verify::<EcdsaP256>::verify(self.pka, input, &key.public, &result)? {
-                            return Err(ErrorKind::Backend);
+                        match Verify::<EcdsaP256>::verify(self.pka, input, &key.public, &result) {
+                            Ok(()) => {}
+                            Err(VerifyError::Invalid) => return Err(ErrorKind::Backend),
+                            Err(VerifyError::Machine(error)) => return Err(error),
                         }
                         *signature = result;
                         return Ok(());

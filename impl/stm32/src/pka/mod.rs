@@ -15,7 +15,9 @@ use v1 as hw;
 use v2 as hw;
 
 use krabi_crypto_hal::alg::{EcdsaP256, P256, PublicExp, X25519};
-use krabi_crypto_hal::{ErrorKind, ErrorType, KeyExchange, KxParams, ModExp, Secret, Verify};
+use krabi_crypto_hal::{
+    ErrorKind, ErrorType, KeyExchange, KxParams, ModExp, Secret, Verify, VerifyError,
+};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
@@ -97,21 +99,25 @@ impl Verify<EcdsaP256> for Stm32Pka {
         input: &[u8; 32],
         public_key: &[u8; 64],
         signature: &[u8; 64],
-    ) -> Result<bool, ErrorKind> {
+    ) -> Result<(), VerifyError<ErrorKind>> {
         self.check_ready()?;
         let [r, s] = signature.as_chunks::<32>().0 else {
-            return Ok(false);
+            return Err(VerifyError::Invalid);
         };
         if !scalar_in_range(r) || !scalar_in_range(s) {
-            return Ok(false);
+            return Err(VerifyError::Invalid);
         }
-        hw::ecdsa_p256_verify(
+        if hw::ecdsa_p256_verify(
             &self.peripheral,
             &mut self.poisoned,
             public_key,
             signature,
             input,
-        )
+        )? {
+            Ok(())
+        } else {
+            Err(VerifyError::Invalid)
+        }
     }
 }
 
