@@ -36,8 +36,9 @@ pub(crate) enum SignOutcome {
 /// Owns the STM32 PKA peripheral.
 ///
 /// The board enables the PKA clock before calling [`Stm32Pka::new`]. On a
-/// command fault or timeout, the driver latches a poisoned state until the
-/// board resets the peripheral and constructs a fresh driver.
+/// command fault or timeout, the driver latches a poisoned state, attempts to
+/// abort the command and zero PKA RAM, and stays poisoned until the board
+/// resets the peripheral through RCC and constructs a fresh driver.
 pub struct Stm32Pka {
     peripheral: pac::PKA,
     poisoned: bool,
@@ -53,6 +54,10 @@ impl Stm32Pka {
     }
 
     /// Release the underlying PAC peripheral token.
+    ///
+    /// Every driver call that completes leaves PKA RAM zeroed. After a
+    /// poisoning fault the abort may not have reached idle, so RAM may still
+    /// hold operands; reset the PKA through RCC before reusing the token.
     pub fn free(self) -> pac::PKA {
         self.peripheral
     }
@@ -65,9 +70,24 @@ impl Stm32Pka {
         }
     }
 
-    pub(crate) fn p256_public(&mut self, scalar: &[u8; 32]) -> Result<[u8; 64], ErrorKind> {
+    /// Run `op` on a ready PKA, wiping PKA RAM if it poisons the driver.
+    ///
+    /// The per-command clears skip a poisoned PKA because the sequencer may
+    /// still be running; the wipe aborts it first.
+    fn guarded<T>(
+        &mut self,
+        op: impl FnOnce(&pac::PKA, &mut bool) -> Result<T, ErrorKind>,
+    ) -> Result<T, ErrorKind> {
         self.check_ready()?;
-        hw::p256_public(&self.peripheral, &mut self.poisoned, scalar)
+        let result = op(&self.peripheral, &mut self.poisoned);
+        if self.poisoned {
+            hw::wipe(&self.peripheral);
+        }
+        result
+    }
+
+    pub(crate) fn p256_public(&mut self, scalar: &[u8; 32]) -> Result<[u8; 64], ErrorKind> {
+        self.guarded(|pka, poisoned| hw::p256_public(pka, poisoned, scalar))
     }
 
     pub(crate) fn ecdsa_p256_sign(
@@ -77,15 +97,7 @@ impl Stm32Pka {
         nonce: &[u8; 32],
         signature: &mut [u8; 64],
     ) -> Result<SignOutcome, ErrorKind> {
-        self.check_ready()?;
-        hw::ecdsa_p256_sign(
-            &self.peripheral,
-            &mut self.poisoned,
-            d,
-            hash,
-            nonce,
-            signature,
-        )
+        self.guarded(|pka, poisoned| hw::ecdsa_p256_sign(pka, poisoned, d, hash, nonce, signature))
     }
 }
 
@@ -107,13 +119,9 @@ impl Verify<EcdsaP256> for Stm32Pka {
         if !scalar_in_range(r) || !scalar_in_range(s) {
             return Err(VerifyError::Invalid);
         }
-        if hw::ecdsa_p256_verify(
-            &self.peripheral,
-            &mut self.poisoned,
-            public_key,
-            signature,
-            input,
-        )? {
+        if self.guarded(|pka, poisoned| {
+            hw::ecdsa_p256_verify(pka, poisoned, public_key, signature, input)
+        })? {
             Ok(())
         } else {
             Err(VerifyError::Invalid)
@@ -151,14 +159,7 @@ impl ModExp<PublicExp> for Stm32Pka {
             out[width - 1] = 1;
             return Ok(());
         }
-        hw::modexp(
-            &self.peripheral,
-            &mut self.poisoned,
-            base,
-            exponent,
-            modulus,
-            out,
-        )?;
+        self.guarded(|pka, poisoned| hw::modexp(pka, poisoned, base, exponent, modulus, out))?;
         if &*out >= modulus {
             out.fill(0);
             return Err(ErrorKind::Backend);
@@ -196,21 +197,17 @@ impl KeyExchange<P256> for Stm32Pka {
         shared: &mut [u8; 32],
     ) -> Result<(), ErrorKind> {
         shared.fill(0);
-        self.check_ready()?;
         let mut point = Zeroizing::new([0u8; 64]);
-        if !hw::p256_valid_point(&self.peripheral, &mut self.poisoned, peer)? {
-            return Err(ErrorKind::InvalidInput);
-        }
-        hw::p256_scalar_mul(
-            &self.peripheral,
-            &mut self.poisoned,
-            &secret.as_inner().0,
-            peer,
-            &mut point,
-        )?;
-        if !hw::p256_valid_point(&self.peripheral, &mut self.poisoned, &point)? {
-            return Err(ErrorKind::Backend);
-        }
+        self.guarded(|pka, poisoned| {
+            if !hw::p256_valid_point(pka, poisoned, peer)? {
+                return Err(ErrorKind::InvalidInput);
+            }
+            hw::p256_scalar_mul(pka, poisoned, &secret.as_inner().0, peer, &mut point)?;
+            if !hw::p256_valid_point(pka, poisoned, &point)? {
+                return Err(ErrorKind::Backend);
+            }
+            Ok(())
+        })?;
         if bool::from(point[..32].ct_eq(&[0; 32])) {
             return Err(ErrorKind::InvalidInput);
         }
@@ -233,12 +230,12 @@ impl KeyExchange<X25519> for Stm32Pka {
         public: &mut [u8; 32],
     ) -> Result<Secret<X25519, Self::Secret>, ErrorKind> {
         public.fill(0);
-        self.check_ready()?;
         let scalar = Zeroizing::new(*entropy);
         let mut base = [0u8; 32];
         base[0] = 9;
-        let mut field = hw::Field::new(&self.peripheral, &mut self.poisoned);
-        x25519::ladder(&mut field, &scalar, &base, public)?;
+        self.guarded(|pka, poisoned| {
+            x25519::ladder(&mut hw::Field::new(pka, poisoned), &scalar, &base, public)
+        })?;
         Ok(Secret::new(X25519Scalar(scalar)))
     }
 
@@ -249,8 +246,13 @@ impl KeyExchange<X25519> for Stm32Pka {
         shared: &mut [u8; 32],
     ) -> Result<(), ErrorKind> {
         shared.fill(0);
-        self.check_ready()?;
-        let mut field = hw::Field::new(&self.peripheral, &mut self.poisoned);
-        x25519::ladder(&mut field, &secret.as_inner().0, peer, shared)
+        self.guarded(|pka, poisoned| {
+            x25519::ladder(
+                &mut hw::Field::new(pka, poisoned),
+                &secret.as_inner().0,
+                peer,
+                shared,
+            )
+        })
     }
 }

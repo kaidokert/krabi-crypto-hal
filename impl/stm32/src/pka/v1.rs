@@ -92,6 +92,21 @@ fn enable_pka(pka: &RegisterBlock) -> Result<(), ErrorKind> {
     Err(ErrorKind::Backend)
 }
 
+/// Abort any running command and zero all of PKA RAM.
+///
+/// Clearing `EN` aborts a command in progress. Returns `false` if the PKA does
+/// not come back idle; RAM may then hold operands until an RCC reset.
+pub(super) fn wipe(pka: &RegisterBlock) -> bool {
+    pka.cr().write(|w| unsafe { w.bits(0) });
+    let idle = enable_pka(pka).is_ok();
+    if idle {
+        clear_ram(pka);
+    }
+    pka.clrfr().write(|w| unsafe { w.bits(DONE | FAULT) });
+    pka.cr().write(|w| unsafe { w.bits(0) });
+    idle
+}
+
 fn command<T>(
     pka: &RegisterBlock,
     poisoned: &mut bool,
@@ -124,7 +139,8 @@ fn command<T>(
             return output;
         }
     }
-    // Never touch operand RAM while the sequencer may still be busy.
+    // Never touch operand RAM while the sequencer may still be busy; `wipe`
+    // aborts it before clearing.
     pka.cr().write(|w| unsafe { w.bits(0) });
     Err(ErrorKind::Backend)
 }

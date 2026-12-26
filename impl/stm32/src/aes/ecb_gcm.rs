@@ -30,6 +30,21 @@ fn disable(regs: &Regs) {
     regs.cr().write(|w| unsafe { w.bits(FLUSH) });
 }
 
+#[cfg(feature = "_aes-v2")]
+const BUSY: u32 = 1 << 3;
+#[cfg(feature = "_cryp")]
+const BUSY: u32 = 1 << 4;
+
+/// Disable the peripheral and clear its key; `false` if it does not report
+/// idle.
+pub(super) fn stop(peripheral: &AesPeripheral) -> bool {
+    let regs: &Regs = peripheral;
+    disable(regs);
+    let idle = (0..POLLS).any(|_| regs.sr().read().bits() & BUSY == 0);
+    clear_keys(regs);
+    idle
+}
+
 #[cfg(feature = "_cryp")]
 fn write_cryp_key(regs: &Regs, w0: u32, w1: u32, w2: u32, w3: u32) {
     #[cfg(feature = "stm32f750")]

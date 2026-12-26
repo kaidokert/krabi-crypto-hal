@@ -15,6 +15,8 @@ use crate::x25519::{Field25519, P25519};
 pub(super) const MAX_MODEXP_BYTES: usize = 256; // 2048-bit
 
 const SPIN: u32 = 20_000_000;
+/// PKA RAM size in words (RM0481; `PKA_RAM_SIZE` in ST's H5 HAL).
+const RAM_WORDS: usize = 1334;
 const ECDSA_VALID_MAGIC: u32 = 0xD60D;
 const SIGN_R_ZERO: u32 = 0xA3B7;
 const SIGN_S_ZERO: u32 = 0xF946;
@@ -164,6 +166,34 @@ fn pka_run(pka: &RegisterBlock, poisoned: &mut bool, mode: u8) -> Result<(), Err
     }
 }
 
+/// Abort any running command and zero all of PKA RAM.
+///
+/// Clearing `EN` aborts a command in progress. Returns `false` if the PKA does
+/// not come back idle; RAM may then hold operands until an RCC reset.
+pub(super) fn wipe(pka: &RegisterBlock) -> bool {
+    pka.cr().write(|w| w.en().clear_bit());
+    let mut spun = 0u32;
+    while pka.cr().read().en().bit_is_clear() && spun < SPIN {
+        pka.cr().write(|w| w.en().set_bit());
+        spun += 1;
+    }
+    spun = 0;
+    while (pka.sr().read().initok().bit_is_clear() || pka.sr().read().busy().bit_is_set())
+        && spun < SPIN
+    {
+        spun += 1;
+    }
+    let sr = pka.sr().read();
+    let idle =
+        pka.cr().read().en().bit_is_set() && sr.initok().bit_is_set() && sr.busy().bit_is_clear();
+    if idle {
+        clear_ram(pka);
+    }
+    clear_flags(pka);
+    pka.cr().write(|w| w.en().clear_bit());
+    idle
+}
+
 fn bit_len_be(x: &[u8]) -> u32 {
     for (i, &b) in x.iter().enumerate() {
         if b != 0 {
@@ -213,45 +243,12 @@ unsafe fn read_operand_width(
     out[..byte_count].copy_from_slice(&padded[words * 4 - byte_count..words * 4]);
 }
 
-fn clear_arithmetic_ram(pka: &RegisterBlock, words: usize) {
-    unsafe {
-        for base in [ARITH_OP1, ARITH_OP2, ARITH_MODULUS, ARITH_RESULT] {
-            for index in 0..words * 2 + 2 {
-                ram_w(pka, base + index, 0);
-            }
-        }
-        for index in 0..words + 2 {
-            ram_w(pka, MODEXP_RESULT + index, 0);
-        }
-    }
-}
-
-fn clear_eccmul_ram(pka: &RegisterBlock) {
-    unsafe {
-        for base in [
-            ECCMUL_A_COEFF,
-            ECCMUL_B_COEFF,
-            ECCMUL_MOD_P,
-            ECCMUL_K,
-            ECCMUL_PX,
-            ECCMUL_PY,
-            ECCMUL_N,
-            ECCMUL_OUT_Y,
-        ] {
-            for index in 0..10 {
-                ram_w(pka, base + index, 0);
-            }
-        }
-        ram_w(pka, ECCMUL_OUT_ERROR, 0);
-    }
-}
-
-fn clear_ecdsa_sign_secrets(pka: &RegisterBlock) {
-    unsafe {
-        for i in 0..8 {
-            ram_w(pka, SIGN_K + i, 0);
-            ram_w(pka, SIGN_PRIV_D + i, 0);
-        }
+/// Zero all of PKA RAM, including the sequencer's working area, which can
+/// hold values derived from secret operands. Call only while the PKA is
+/// enabled and idle.
+fn clear_ram(pka: &RegisterBlock) {
+    for word in 0..RAM_WORDS {
+        unsafe { ram_w(pka, word, 0) };
     }
 }
 
@@ -330,11 +327,14 @@ pub(super) fn modexp(
         write_operand_be(pka, MODEXP_MODULUS, modulus, op_words);
     }
     pka_run(pka, poisoned, MODE_MODULAR_EXP)?;
-    if unsafe { ram_r(pka, MODEXP_ERROR) } != 0 {
-        return Err(ErrorKind::Backend);
-    }
-    unsafe { read_operand_width(pka, MODEXP_RESULT, out, op_bytes) };
-    Ok(())
+    let result = if unsafe { ram_r(pka, MODEXP_ERROR) } != 0 {
+        Err(ErrorKind::Backend)
+    } else {
+        unsafe { read_operand_width(pka, MODEXP_RESULT, out, op_bytes) };
+        Ok(())
+    };
+    clear_ram(pka);
+    result
 }
 
 pub(super) fn p256_valid_point(
@@ -380,7 +380,7 @@ pub(super) fn p256_valid_point(
         Ok(lhs.as_slice() == x3.as_slice())
     })();
     if !*poisoned {
-        clear_arithmetic_ram(pka, 8);
+        clear_ram(pka);
     }
     result
 }
@@ -417,7 +417,7 @@ pub(super) fn p256_scalar_mul(
         _ => Err(ErrorKind::Backend),
     };
     if !*poisoned {
-        clear_eccmul_ram(pka);
+        clear_ram(pka);
     }
     result
 }
@@ -465,7 +465,9 @@ pub(super) fn ecdsa_p256_verify(
         write_operand_be(pka, W_ORDER_N, &P256_N, 8);
     }
     pka_run(pka, poisoned, MODE_ECDSA_VERIFY)?;
-    Ok(unsafe { ram_r(pka, W_RESULT) } == ECDSA_VALID_MAGIC)
+    let valid = unsafe { ram_r(pka, W_RESULT) } == ECDSA_VALID_MAGIC;
+    clear_ram(pka);
+    Ok(valid)
 }
 
 pub(super) fn ecdsa_p256_sign(
@@ -506,7 +508,7 @@ pub(super) fn ecdsa_p256_sign(
         },
     };
     if !*poisoned {
-        clear_ecdsa_sign_secrets(pka);
+        clear_ram(pka);
     }
     outcome
 }
@@ -525,7 +527,7 @@ impl<'a> Field<'a> {
 impl Drop for Field<'_> {
     fn drop(&mut self) {
         if !*self.poisoned {
-            clear_arithmetic_ram(self.pka, 8);
+            clear_ram(self.pka);
         }
     }
 }

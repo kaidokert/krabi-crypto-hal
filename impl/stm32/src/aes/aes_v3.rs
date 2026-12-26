@@ -25,6 +25,21 @@ fn disable_and_wait(aes: &RegisterBlock) -> Result<(), ErrorKind> {
     Err(ErrorKind::Backend)
 }
 
+/// Disable the peripheral and clear its key; `false` if it does not report
+/// idle.
+pub(super) fn stop(aes: &RegisterBlock) -> bool {
+    let idle = disable_and_wait(aes).is_ok();
+    clear_key(aes);
+    idle
+}
+
+fn clear_key(aes: &RegisterBlock) {
+    aes.keyr3().reset();
+    aes.keyr2().reset();
+    aes.keyr1().reset();
+    aes.keyr0().reset();
+}
+
 fn wait_ccf(aes: &RegisterBlock) -> Result<(), ErrorKind> {
     for _ in 0..SPIN_LIMIT {
         let status = aes.isr().read();
@@ -73,10 +88,7 @@ pub(super) fn gcm(
     let result = run_gcm(aes, key, iv, aad, buf, encrypt, tag);
     let stopped = disable_and_wait(aes);
     clear_flags(aes);
-    aes.keyr3().reset();
-    aes.keyr2().reset();
-    aes.keyr1().reset();
-    aes.keyr0().reset();
+    clear_key(aes);
     result.and(stopped)
 }
 
